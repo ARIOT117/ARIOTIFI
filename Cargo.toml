@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 async-channel = "2"
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 serde_json = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

@@ -1,3 +1,7 @@
+#[allow(dead_code)] // Lo usará la interfaz (Tarea 6).
+mod api;
+#[allow(dead_code)] // Lo usará la interfaz (Tarea 6).
+mod auth;
 mod color;
 mod covers;
 mod lyrics;
