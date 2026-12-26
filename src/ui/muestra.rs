@@ -1,0 +1,71 @@
+// Biblioteca inventada de `--demo`: sin red ni sesión.
+
+use super::Track;
+use crate::api::{ApiError, Kind, PAGE, Record};
+
+const PLACES: [&str; 20] = [
+    "Puerto", "Jardín", "Cuarto", "Río", "Nave", "Faro", "Patio", "Salón", "Marea", "Ladera", "Sierra", "Azotea",
+    "Umbral", "Bosque", "Duna", "Terraza", "Bahía", "Cumbre", "Llano", "Mirador",
+];
+const TRAITS: [&str; 25] = [
+    "de Sal", "sin Reloj", "de Papel", "Azul", "de Invierno", "Celeste", "de Vidrio", "en Calma", "de Cobre",
+    "Gris", "de Abril", "Al Alba", "de Humo", "Verde", "del Norte", "de Lino", "Sin Nombre", "de Ámbar",
+    "del Sur", "de Agua", "de Cal", "de Arena", "de Octubre", "Sin Fin", "de Niebla",
+];
+const ARTISTS: [&str; 7] = [
+    "Orilla Doble", "Cobalto Verde", "Mara Quiroz", "Teo Abundis", "Los Faroles Mudos", "Ina Valdor", "Nueve Tejados",
+];
+const COVERS: [&str; 3] = ["luz", "rio", "nav"];
+
+fn title(n: usize) -> String {
+    format!("{} {}", PLACES[n % PLACES.len()], TRAITS[(n / PLACES.len() + n) % TRAITS.len()])
+}
+
+pub fn library() -> Result<Vec<Record>, ApiError> {
+    #[cfg(debug_assertions)]
+    match std::env::var("SPOTY_COLLECTION").as_deref() {
+        Ok("entrar") => return Err(ApiError::NeedsLogin),
+        Ok("error") => return Err(ApiError::Offline),
+        _ => {}
+    }
+    let record = |n: usize| {
+        let kind = match n {
+            0 => Kind::Liked,
+            n if n % 3 == 0 => Kind::Playlist,
+            _ => Kind::Album,
+        };
+        Record {
+            uri: format!("demo:disc:{n}"),
+            id: n.to_string(),
+            title: if n == 0 { "Canciones que te gustan".into() } else { title(n) },
+            subtitle: if n == 0 { String::new() } else { ARTISTS[n % ARTISTS.len()].into() },
+            // Cada una con su dirección, para que la memoria se mida como con portadas distintas.
+            cover_url: (n > 0 && n % 17 != 0).then(|| format!("demo:{}#{n}", COVERS[n % COVERS.len()])),
+            kind,
+        }
+    };
+    Ok((0..500).map(record).collect())
+}
+
+pub fn tracks(record: &Record, offset: u32) -> Result<(Vec<Track>, bool), ApiError> {
+    let n: usize = record.id.parse().unwrap_or(0);
+    let total = match record.kind {
+        Kind::Liked => 230,
+        Kind::Album => 12,
+        Kind::Playlist => 30 + (n as u32 % 4) * 40,
+    };
+    let song = |i: u32| {
+        let seed = n * 31 + i as usize * 7;
+        let own = record.kind == Kind::Album;
+        Track {
+            uri: format!("demo:song:{n}:{i}"),
+            title: title(seed),
+            artist: if own { record.subtitle.clone() } else { ARTISTS[(seed + i as usize) % ARTISTS.len()].into() },
+            album: record.title.clone(),
+            cover_url: record.cover_url.clone(),
+            duration_ms: 150_000 + (seed as u64 * 1733) % 150_000,
+        }
+    };
+    let end = total.min(offset.saturating_add(PAGE));
+    Ok(((offset..end).map(song).collect(), end < total))
+}

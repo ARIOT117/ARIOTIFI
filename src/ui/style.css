@@ -2,8 +2,15 @@ window.spoty { background: #050506; color: #ffffff; font-family: "Adwaita Sans",
 window.spoty.csd { border-radius: 22px; }
 window.spoty.maximized, window.spoty.fullscreen { border-radius: 0; }
 
-.topbar { padding: 12px 14px 0 26px; min-height: 36px; }
-.room { font-size: 13px; font-weight: 600; }
+.topbar { padding: 12px 14px 0 18px; min-height: 36px; }
+button.room {
+  min-width: 0; min-height: 0; padding: 4px 8px; border: 0; border-radius: 99px;
+  background: none; box-shadow: none; outline: none;
+  font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, .55);
+}
+button.room:checked { color: #ffffff; }
+button.room:hover { background: rgba(255, 255, 255, .1); }
+button.room:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }
 .topbar windowcontrols button, .topbar windowcontrols image { color: #ffffff; }
 
 .cover, .covers { border-radius: 16px; }
@@ -55,3 +62,28 @@ button.title-link:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); ou
   padding: 6px 16px; border-radius: 99px; background: rgba(0, 0, 0, .6);
   font-size: 13px; font-weight: 600; font-feature-settings: "tnum";
 }
+
+/* El margen negativo da aire sin que la barra crezca. */
+.pill { margin: -3px 0; padding: 5px 8px; border-radius: 14px; background: rgba(0, 0, 0, .35); }
+.pill button.title-link { padding: 0 6px 0 0; border-radius: 8px; }
+.thumb { border-radius: 8px; }
+.pill-title { font-size: 13px; font-weight: 600; }
+
+gridview.shelf, listview.songs { background: none; }
+gridview.shelf { padding: 16px 40px 24px; }
+gridview.shelf > child { padding: 14px 0; background: none; outline: none; }
+gridview.shelf > child:focus-visible .tile { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 8px; }
+.tile { border-radius: 16px; }
+.song { font-size: 15px; font-weight: 600; color: #ffffff; }
+.secondary { font-size: 13px; font-weight: 500; color: rgba(255, 255, 255, .64); }
+
+/* Los márgenes de la repisa (56): a la derecha se descuentan los 14 que ya pone la fila. */
+.disc { padding: 20px 42px 0 56px; }
+.disc-title { font-size: 28px; font-weight: 800; letter-spacing: -.4px; }
+button.title-link.flush { padding: 0; border-radius: 8px; }
+listview.songs > row { padding: 0 2px; background: none; border-radius: 16px; outline: none; }
+listview.songs > row:hover { background: rgba(255, 255, 255, .08); }
+listview.songs > row:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: -2px; }
+.row { min-height: 52px; padding: 0 12px; }
+.row .time { color: rgba(255, 255, 255, .58); }
+.row.playing .song { font-weight: 800; }

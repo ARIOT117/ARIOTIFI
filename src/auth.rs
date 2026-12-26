@@ -117,10 +117,6 @@ pub fn login(client_id: &str, cancel: &AtomicBool) -> Result<(), AuthError> {
     })
 }
 
-pub fn access_token() -> Result<String, AuthError> {
-    shared().token(&client_id()?, None)
-}
-
 fn base64url(bytes: &[u8]) -> String {
     glib::base64_encode(bytes).replace('+', "-").replace('/', "_").replace('=', "")
 }
@@ -420,10 +416,9 @@ pub mod tests {
 
     #[test]
     fn network_and_server_failures_keep_the_session() {
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (down, _) = fake(|_, _| ("503 No".into(), String::new()));
         let (limited, _) = fake(|_, _| ("429 No".into(), String::new()));
-        for url in [format!("http://{closed}"), down, limited] {
+        for url in ["http://127.0.0.1:1".into(), down, limited] {
             let (auth, store) = signed_in(url);
             assert_eq!(auth.token("id", None), Err(AuthError::Offline));
             assert_eq!(store.get().unwrap().as_deref(), Some("viejo"));

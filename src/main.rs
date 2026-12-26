@@ -1,7 +1,7 @@
-#[allow(dead_code)] // Lo usará la interfaz (Tarea 6).
 mod api;
-#[allow(dead_code)] // Lo usará la interfaz (Tarea 6).
 mod auth;
+#[cfg(debug_assertions)]
+mod capture;
 mod color;
 mod covers;
 mod lyrics;
@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use ui::coleccion::Coleccion;
 use ui::{Command, Repeat, Track, sala::Sala};
 
 struct Demo {
@@ -86,9 +87,18 @@ impl Demo {
         }
     }
 
+    /// Desde la Colección: el disco entero, empezando en `uri`.
+    fn play(&mut self, tracks: Vec<Track>, uri: Option<&str>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.index = tracks.iter().position(|t| Some(t.uri.as_str()) == uri).unwrap_or(0);
+        (self.tracks, self.playing) = (tracks, true);
+    }
+
     fn skip(&mut self, step: usize) -> u64 {
         let len = self.tracks.len();
-        let step = if self.shuffle { glib::random_int_range(1, len as i32) as usize } else { step };
+        let step = if self.shuffle && len > 1 { glib::random_int_range(1, len as i32) as usize } else { step };
         self.index = (self.index + step) % len;
         0
     }
@@ -255,23 +265,50 @@ fn main() -> glib::ExitCode {
             return;
         }
         let sala = Sala::new();
-        let window = ui::window(app, &sala);
-        if demo {
+        let (coleccion, window) = if demo {
             let state = Rc::new(RefCell::new(Demo::new()));
             state.borrow().show(&sala, 78_000);
-            let target = sala.clone();
+            let (target, shared) = (sala.clone(), state.clone());
             sala.connect_command(move |command| {
-                let mut demo = state.borrow_mut();
+                let mut demo = shared.borrow_mut();
                 let position = demo.apply(command, target.position_ms());
                 demo.show(&target, position);
             });
+            let target = sala.clone();
+            let coleccion = Coleccion::new(true, move |record, uri, done| {
+                let tracks = ui::demo_tracks_of(&record, uri.as_deref());
+                state.borrow_mut().play(tracks, uri.as_deref());
+                state.borrow().show(&target, 0);
+                done();
+            });
+            let window = ui::window(app, &sala, &coleccion, false);
+            (coleccion, window)
         } else {
+            let target = sala.clone();
+            let coleccion = Coleccion::new(false, move |record, uri, done| {
+                let sala = target.clone();
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || api::play_in(&record, uri.as_deref())).await;
+                    done();
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => sala.notify(&ui::textos::play(&error)),
+                        Err(_) => sala.notify("No pude reproducir"),
+                    }
+                });
+            });
+            let window = ui::window(app, &sala, &coleccion, true);
             connect_spotify(&sala, &soloist);
             room.replace(Some(sala.clone()));
-        }
+            (coleccion, window)
+        };
         window.present();
+        // Sin foco inicial: el espacio pausa en vez de pulsar el primer botón.
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
         #[cfg(debug_assertions)]
-        capture(&window);
+        capture::run(&window, &sala, &coleccion);
+        #[cfg(not(debug_assertions))]
+        drop(coleccion);
     });
     // GTK no conoce --demo, así que no recibe los argumentos.
     let code = app.run_with_args::<&str>(&[]);
@@ -281,62 +318,6 @@ fn main() -> glib::ExitCode {
     // Con la ventana ya cerrada, se espera a que Soloist termine.
     drop(running.take());
     code
-}
-
-/// Solo en compilación de depuración: con `SPOTY_SHOT=ruta.png` guarda la ventana y sale.
-/// `SPOTY_SIZE=AxB` fija el tamaño, `SPOTY_CLICK=Siguiente,Pausar` pulsa esos botones y
-/// `SPOTY_FOCUS=n` avanza el foco n veces.
-/// Pensado para `GDK_BACKEND=broadway`, que no enseña nada en el escritorio.
-#[cfg(debug_assertions)]
-fn capture(window: &gtk::ApplicationWindow) {
-    let Some(path) = std::env::var_os("SPOTY_SHOT") else {
-        return;
-    };
-    let var = |name| std::env::var(name).unwrap_or_default();
-    if let Some((w, h)) = var("SPOTY_SIZE").split_once('x') {
-        let (w, h) = (w.parse().unwrap_or(1100), h.parse().unwrap_or(760));
-        window.set_default_size(w, h);
-        // Broadway finge un monitor de 1024x768; el mínimo sí se respeta por encima de eso.
-        window.set_size_request(w, h);
-    }
-    let window = window.clone();
-    glib::spawn_future_local(async move {
-        let wait = || glib::timeout_future(std::time::Duration::from_millis(900));
-        wait().await;
-        for name in var("SPOTY_CLICK").split(',').filter(|n| !n.is_empty()) {
-            if let Some(button) = find_button(window.upcast_ref(), name) {
-                button.emit_clicked();
-            }
-            wait().await;
-        }
-        for _ in 0..var("SPOTY_FOCUS").parse().unwrap_or(0) {
-            window.child_focus(gtk::DirectionType::TabForward);
-            gtk::prelude::GtkWindowExt::set_focus_visible(&window, true);
-        }
-        wait().await;
-        let (w, h) = (window.width(), window.height());
-        let snapshot = gtk::Snapshot::new();
-        gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, w.into(), h.into());
-        let renderer = gtk::gsk::CairoRenderer::new();
-        if let (Some(node), Ok(())) = (snapshot.to_node(), renderer.realize_for_display(&gtk::prelude::WidgetExt::display(&window))) {
-            let area = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
-            if let Err(error) = renderer.render_texture(node, Some(&area)).save_to_png(&path) {
-                eprintln!("No se pudo guardar la captura: {error}");
-            }
-            renderer.unrealize();
-        }
-        window.close();
-    });
-}
-
-#[cfg(debug_assertions)]
-fn find_button(widget: &gtk::Widget, tooltip: &str) -> Option<gtk::Button> {
-    if let Some(button) = widget.downcast_ref::<gtk::Button>()
-        && button.tooltip_text().as_deref() == Some(tooltip)
-    {
-        return Some(button.clone());
-    }
-    std::iter::successors(widget.first_child(), |w| w.next_sibling()).find_map(|w| find_button(&w, tooltip))
 }
 
 #[cfg(test)]

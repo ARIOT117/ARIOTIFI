@@ -1,4 +1,5 @@
 use super::letra::Letra;
+use super::portadas::shrink;
 use super::{Command, Repeat, Track, demo_cover};
 use crate::player::{Volume, clamp_position};
 use crate::{color, covers, paint, settings};
@@ -19,12 +20,11 @@ const VOLUME_STEP: u8 = 5;
 const DEFAULT_VOLUME: u8 = 60;
 
 const PREVIOUS: &str = include_str!("../../assets/icons/media-skip-backward-symbolic.svg");
-const NEXT: &str = include_str!("../../assets/icons/media-skip-forward-symbolic.svg");
+pub(super) const NEXT: &str = include_str!("../../assets/icons/media-skip-forward-symbolic.svg");
 const SHUFFLE: &str = include_str!("../../assets/icons/media-playlist-shuffle-symbolic.svg");
 const REPEAT: &str = include_str!("../../assets/icons/media-playlist-repeat-symbolic.svg");
 const REPEAT_ONE: &str = include_str!("../../assets/icons/media-playlist-repeat-song-symbolic.svg");
 const LYRICS: &str = include_str!("../../assets/icons/spoty-lyrics-symbolic.svg");
-const SPOTIFY: &str = include_str!("../../assets/icons/spoty-spotify-symbolic.svg");
 
 /// Fondo de arriba y de abajo.
 type Room = [paint::Rgb; 2];
@@ -33,11 +33,14 @@ type Room = [paint::Rgb; 2];
 pub struct Sala(Rc<Inner>);
 
 struct Inner {
-    root: gtk::Overlay,
+    body: gtk::Box,
     background: gtk::DrawingArea,
     covers: gtk::Stack,
     cover: RefCell<covers::Slot>,
     images: [gtk::Image; 2],
+    /// La portada en chico, para la pastilla.
+    thumb: RefCell<Option<gdk::Texture>>,
+    changed: RefCell<Option<Rc<dyn Fn()>>>,
     blank: gtk::DrawingArea,
     details: gtk::Box,
     bars: gtk::DrawingArea,
@@ -55,7 +58,6 @@ struct Inner {
     empty_text: gtk::Label,
     empty_play: gtk::Button,
     title_button: gtk::Button,
-    spotify_button: gtk::Button,
     /// Con Spotify de verdad: enlaces y volumen recordado.
     spotify: Cell<bool>,
     toast: gtk::Label,
@@ -133,6 +135,20 @@ fn control(svg: &str, name: &str, button: i32, pixels: i32, role: gtk::Accessibl
     control
 }
 
+/// Un botón de icono sin marca de "activo": sin ella el icono queda al centro.
+pub(super) fn flat(svg: &str, name: &str, button: i32, pixels: i32) -> gtk::Button {
+    let flat = control(svg, name, button, pixels, gtk::AccessibleRole::Button);
+    if let Some(face) = flat.child() {
+        if let Some(image) = face.first_child() {
+            image.set_margin_top(0);
+        }
+        if let Some(dot) = face.last_child() {
+            dot.set_visible(false);
+        }
+    }
+    flat
+}
+
 fn label(class: &str) -> gtk::Label {
     let label = gtk::Label::builder()
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -196,28 +212,6 @@ fn just_ended(playing: bool, position: u64, duration: u64, already: bool) -> boo
 impl Sala {
     pub fn new() -> Sala {
         let background = gtk::DrawingArea::new();
-
-        let room = gtk::Label::builder().label("Sala").halign(gtk::Align::Start).hexpand(true).build();
-        room.add_css_class("room");
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        bar.add_css_class("topbar");
-        bar.append(&room);
-        let spotify_button = gtk::Button::builder()
-            .child(&gtk::Image::builder().pixel_size(21).build())
-            .tooltip_text("Abrir en Spotify")
-            .valign(gtk::Align::Center)
-            .width_request(32)
-            .height_request(32)
-            .visible(false)
-            .build();
-        if let Some(image) = spotify_button.child().and_downcast::<gtk::Image>() {
-            image.set_paintable(icon(SPOTIFY, "#ffffff").as_ref());
-        }
-        spotify_button.add_css_class("control");
-        spotify_button.update_property(&[accessible::Property::Label("Abrir en Spotify")]);
-        bar.append(&spotify_button);
-        bar.append(&gtk::WindowControls::new(gtk::PackType::End));
-        let handle = gtk::WindowHandle::builder().child(&bar).build();
 
         let images = [gtk::Image::new(), gtk::Image::new()];
         let covers = gtk::Stack::builder()
@@ -365,30 +359,26 @@ impl Sala {
         body.append(&content);
         body.append(&side);
 
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        column.append(&handle);
-        column.append(&body);
-        // La columna va encima del fondo y no cuenta para el tamaño mínimo:
-        // así la ventana puede encogerse aunque la portada esté grande.
-        let root = gtk::Overlay::builder().child(&background).build();
-        root.add_overlay(&column);
         let toast = gtk::Label::builder()
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
             .margin_top(14)
             .can_target(false)
+            .wrap(true)
+            .max_width_chars(48)
             .visible(false)
             .accessible_role(gtk::AccessibleRole::Status)
             .build();
         toast.add_css_class("toast");
-        root.add_overlay(&toast);
 
         let (color, accent) = bare_palette();
         let sala = Sala(Rc::new(Inner {
-            root,
+            body,
             background,
             covers,
             images,
+            thumb: RefCell::default(),
+            changed: RefCell::default(),
             blank,
             details,
             bars,
@@ -406,7 +396,6 @@ impl Sala {
             empty_text,
             empty_play,
             title_button,
-            spotify_button,
             spotify: Cell::new(false),
             toast,
             toast_timer: RefCell::new(None),
@@ -449,8 +438,41 @@ impl Sala {
         sala
     }
 
-    pub fn root(&self) -> &gtk::Overlay {
-        &self.0.root
+    /// El fondo, el cuerpo y el aviso los coloca la ventana: el fondo lo comparten los cuartos.
+    pub fn background(&self) -> &gtk::DrawingArea {
+        &self.0.background
+    }
+
+    pub fn body(&self) -> &gtk::Box {
+        &self.0.body
+    }
+
+    pub fn toast(&self) -> &gtk::Label {
+        &self.0.toast
+    }
+
+    /// Avisa cuando cambia lo que suena o su portada.
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.0.changed.replace(Some(Rc::new(f)));
+    }
+
+    fn changed(&self) {
+        let f = self.0.changed.borrow().clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    pub fn current(&self) -> Option<Track> {
+        self.0.track.borrow().clone()
+    }
+
+    pub fn playing(&self) -> bool {
+        self.0.playing.get()
+    }
+
+    pub fn thumb(&self) -> Option<gdk::Texture> {
+        self.0.thumb.borrow().clone()
     }
 
     pub fn connect_command(&self, f: impl Fn(Command) + 'static) {
@@ -465,13 +487,11 @@ impl Sala {
 
     /// Enciende lo que solo tiene sentido con Spotify de verdad.
     pub fn enable_spotify(&self) {
-        let ui = &self.0;
-        ui.spotify.set(true);
-        ui.spotify_button.set_visible(true);
+        self.0.spotify.set(true);
     }
 
     /// `home`: sin canción que enlazar, abre la portada de Spotify.
-    fn open_spotify(&self, home: bool) {
+    pub(super) fn open_spotify(&self, home: bool) {
         let url = self.0.track.borrow().as_ref().and_then(|t| spotify_url(&t.uri));
         let url = url.or_else(|| home.then(|| "https://open.spotify.com".into()));
         let Some(url) = url.filter(|_| self.0.spotify.get()) else { return };
@@ -522,14 +542,24 @@ impl Sala {
     }
 
     fn show_volume(&self) {
+        let text = format!("Volumen {} %", self.0.volume.get().shown);
+        self.notify_for(&text, Duration::from_millis(1200));
+    }
+
+    /// Un aviso breve arriba.
+    pub fn notify(&self, text: &str) {
+        self.notify_for(text, Duration::from_secs(4));
+    }
+
+    fn notify_for(&self, text: &str, time: Duration) {
         let ui = &self.0;
-        ui.toast.set_label(&format!("Volumen {} %", ui.volume.get().shown));
+        ui.toast.set_label(text);
         ui.toast.set_visible(true);
         if let Some(id) = ui.toast_timer.take() {
             id.remove();
         }
         let weak = Rc::downgrade(&self.0);
-        let id = glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+        let id = glib::timeout_add_local_once(time, move || {
             if let Some(ui) = weak.upgrade() {
                 ui.toast_timer.take();
                 ui.toast.set_visible(false);
@@ -564,6 +594,11 @@ impl Sala {
         window.connect_unmap(move |_| s());
         let s = sync.clone();
         window.connect_suspended_notify(move |_| s());
+        // Al cambiar de cuarto la Sala deja de verse sin que la ventana cambie.
+        let s = sync.clone();
+        self.0.body.connect_map(move |_| s());
+        let s = sync.clone();
+        self.0.body.connect_unmap(move |_| s());
         window.settings().connect_gtk_enable_animations_notify(move |_| sync());
     }
 
@@ -616,6 +651,7 @@ impl Sala {
         ui.bars.queue_draw();
         self.refresh();
         self.sync();
+        self.changed();
     }
 
     /// Muestra u oculta la letra y recuerda la elección.
@@ -697,7 +733,8 @@ impl Sala {
         ui.fade_from.set(ui.color.get());
         ui.fade_to.set(room);
         ui.fade_since.set(Instant::now());
-        if !self.visible() || !self.animations() {
+        // El fondo se ve en todos los cuartos.
+        if !self.window_visible() || !self.animations() {
             self.end_fade();
         } else if ui.fade.borrow().is_none() {
             let weak = Rc::downgrade(&self.0);
@@ -761,7 +798,8 @@ impl Sala {
                 }
                 .ok()?;
                 let palette = palette(&dominant(&texture));
-                Some((texture, palette))
+                let thumb = shrink(texture.clone(), 60);
+                Some((texture, thumb, palette))
             })
             .await
             .ok()
@@ -773,17 +811,21 @@ impl Sala {
         });
     }
 
-    fn show_cover(&self, loaded: Option<(gdk::Texture, (Room, String))>) {
+    fn show_cover(&self, loaded: Option<(gdk::Texture, gdk::Texture, (Room, String))>) {
         let ui = &self.0;
-        let Some((texture, palette)) = loaded else {
+        let Some((texture, thumb, palette)) = loaded else {
             ui.covers.set_visible_child(&ui.blank);
+            ui.thumb.take();
             self.set_palette(bare_palette());
+            self.changed();
             return;
         };
+        ui.thumb.replace(Some(thumb));
         let next = usize::from(ui.covers.visible_child().as_ref() == Some(ui.images[0].upcast_ref()));
         ui.images[next].set_paintable(Some(&texture));
         ui.covers.set_visible_child(&ui.images[next]);
         self.set_palette(palette);
+        self.changed();
     }
 
     fn connect_drawing(&self) {
@@ -853,14 +895,12 @@ impl Sala {
             });
         }
 
-        for (button, home) in [(&self.0.title_button, false), (&self.0.spotify_button, true)] {
-            let weak = Rc::downgrade(&self.0);
-            button.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    Sala(ui).open_spotify(home);
-                }
-            });
-        }
+        let weak = Rc::downgrade(&self.0);
+        self.0.title_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                Sala(ui).open_spotify(false);
+            }
+        });
 
         // La rueda sobre la portada es el volumen; sobre la letra sigue siendo desplazar.
         let wheel = gtk::EventControllerScroll::new(
@@ -915,7 +955,7 @@ impl Sala {
         self.0.wave.add_controller(keys);
     }
 
-    fn send(&self, command: Command) {
+    pub(super) fn send(&self, command: Command) {
         let f = self.0.command.borrow().clone();
         if let Some(f) = f {
             f(command);
@@ -923,7 +963,7 @@ impl Sala {
     }
 
     /// Pone al día tiempos y onda; avisa si la canción terminó.
-    fn refresh(&self) {
+    pub(super) fn refresh(&self) {
         let ui = &self.0;
         let position = self.position_ms();
         let text = paint::fmt_time(position);
@@ -949,12 +989,23 @@ impl Sala {
         }
     }
 
-    fn visible(&self) -> bool {
+    pub(super) fn window_visible(&self) -> bool {
         self.0.window.upgrade().is_some_and(|w| w.is_mapped() && !w.is_suspended())
     }
 
+    /// La Sala a la vista, no solo la ventana.
+    fn visible(&self) -> bool {
+        self.window_visible() && self.0.body.is_mapped()
+    }
+
+    /// Solo para medir: si queda algún temporizador o cuadro pendiente.
+    #[cfg(debug_assertions)]
+    pub fn animating(&self) -> bool {
+        self.0.tick.borrow().is_some() || self.0.timer.borrow().is_some()
+    }
+
     fn animations(&self) -> bool {
-        self.0.root.settings().is_gtk_enable_animations()
+        self.0.body.settings().is_gtk_enable_animations()
     }
 
     /// Sonando se anima; en pausa sigue hasta que la onda queda plana.
@@ -966,13 +1017,15 @@ impl Sala {
         let ui = &self.0;
         if !self.visible() || !self.animations() {
             ui.amplitude.set(0.0);
+        }
+        if !self.window_visible() || !self.animations() {
             self.end_fade();
         }
         if self.wants_frames() {
             if ui.tick.borrow().is_none() {
                 ui.last_frame.set(Instant::now());
                 let weak = Rc::downgrade(&self.0);
-                let id = ui.root.add_tick_callback(move |_, _| {
+                let id = ui.body.add_tick_callback(move |_, _| {
                     weak.upgrade().map_or(glib::ControlFlow::Break, |ui| Sala(ui).frame())
                 });
                 ui.tick.replace(Some(id));

@@ -20,7 +20,7 @@ pub enum Kind {
     Playlist,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Record {
     pub uri: String,
     pub id: String,
@@ -59,6 +59,7 @@ pub fn tracks(record: &Record, offset: u32) -> Result<(Vec<Track>, bool), ApiErr
     api()?.tracks(record, offset)
 }
 
+#[allow(dead_code)] // Lo usará Buscar (Tarea 7).
 pub fn search(q: &str) -> Result<Vec<Track>, ApiError> {
     api()?.search(q)
 }
@@ -68,6 +69,7 @@ pub fn play_in(record: &Record, track_uri: Option<&str>) -> Result<(), ApiError>
     api()?.play_in(record, track_uri)
 }
 
+#[allow(dead_code)] // Lo usará la Sala (Tarea 7).
 pub fn last_played() -> Result<Option<Track>, ApiError> {
     api()?.last_played()
 }
@@ -109,6 +111,14 @@ fn image(value: &Value) -> Option<String> {
     text(value.get("images")?.get(0)?, "url")
 }
 
+/// La más chica que mida 300 px o más; los mosaicos no dicen cuánto miden y sale la primera.
+fn cover(value: &Value) -> Option<String> {
+    let images = value.get("images")?.as_array()?;
+    let width = |i: &&Value| i.get("width").and_then(Value::as_u64);
+    let fitting = images.iter().filter(|i| width(i).is_some_and(|w| w >= 300)).min_by_key(width);
+    fitting.and_then(|i| text(i, "url")).or_else(|| image(value))
+}
+
 /// `None` para huecos, locales, episodios y lo que venga incompleto.
 /// `album` suple al que no traen las canciones pedidas dentro de un álbum.
 fn track(value: &Value, album: Option<&Record>) -> Option<Track> {
@@ -146,7 +156,7 @@ fn record(value: &Value, kind: Kind) -> Option<Record> {
         id: text(value, "id")?,
         title: text(value, "name")?,
         subtitle,
-        cover_url: image(value),
+        cover_url: cover(value),
         kind,
     })
 }
@@ -255,6 +265,7 @@ impl Api<'_> {
         Ok((found.collect(), text(&page, "next").is_some()))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn search(&self, q: &str) -> Result<Vec<Track>, ApiError> {
         // Spotify admite hasta 250 caracteres.
         let q: String = q.trim().chars().take(250).collect();
@@ -265,6 +276,7 @@ impl Api<'_> {
         Ok(found.get("tracks").map_or(&[][..], items).iter().filter_map(|t| track(t, None)).collect())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn last_played(&self) -> Result<Option<Track>, ApiError> {
         let recent = self.get("/me/player/recently-played?limit=1")?;
         Ok(items(&recent).iter().find_map(entry))
@@ -413,6 +425,16 @@ mod tests {
             assert!(page.0.is_empty());
             assert_eq!(page.1, more);
         }
+    }
+
+    #[test]
+    fn shelf_covers_are_the_smallest_of_300_or_more() {
+        let images = json!({ "images": [
+            { "url": "grande", "width": 640 }, { "url": "media", "width": 300 }, { "url": "chica", "width": 64 },
+        ] });
+        assert_eq!(cover(&images).as_deref(), Some("media"));
+        assert_eq!(cover(&json!({ "images": [{ "url": "unica", "width": null }] })).as_deref(), Some("unica"));
+        assert_eq!(cover(&json!({ "images": null })), None);
     }
 
     #[test]

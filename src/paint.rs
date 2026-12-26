@@ -136,6 +136,16 @@ pub fn note(cr: &Context, w: f64, h: f64) -> Result<(), Error> {
     cr.paint_with_alpha(0.32)
 }
 
+/// "Canciones que te gustan" no trae portada: la flor sobre el mismo fondo que la nota.
+pub fn liked(cr: &Context, w: f64, h: f64) -> Result<(), Error> {
+    rounded(cr, 0.0, 0.0, w, h, 16.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.09);
+    cr.fill()?;
+    flower(cr, w / 2.0, h / 2.0, w * 0.2, 0.05, 0.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+    cr.fill()
+}
+
 /// Las tres barritas; `seconds` es `None` cuando deben quedarse quietas.
 pub fn bars(cr: &Context, h: f64, seconds: Option<f64>, color: Rgb) -> Result<(), Error> {
     let k = h / 9.0;

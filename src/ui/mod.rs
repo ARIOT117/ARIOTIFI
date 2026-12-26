@@ -1,8 +1,18 @@
+pub mod coleccion;
+mod disco;
 pub mod letra;
+mod muestra;
+mod pastilla;
+mod portadas;
 pub mod sala;
+pub mod textos;
 
 use crate::lyrics::{Lyrics, parse_lrc};
+use coleccion::Coleccion;
 use gtk::prelude::*;
+use pastilla::Pastilla;
+
+const SPOTIFY: &str = include_str!("../../assets/icons/spoty-spotify-symbolic.svg");
 
 #[derive(Clone)]
 pub struct Track {
@@ -16,7 +26,8 @@ pub struct Track {
 }
 
 pub fn demo_cover(url: &str) -> Option<&'static [u8]> {
-    match url {
+    // Lo que siga a "#" solo distingue copias en la Colección de muestra.
+    match url.split('#').next()? {
         "demo:luz" => Some(include_bytes!("../../assets/demo/luz.png")),
         "demo:rio" => Some(include_bytes!("../../assets/demo/rio.png")),
         "demo:nav" => Some(include_bytes!("../../assets/demo/nav.png")),
@@ -24,12 +35,27 @@ pub fn demo_cover(url: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// Las canciones del disco de muestra, hasta la página donde esté `uri`.
+pub fn demo_tracks_of(record: &crate::api::Record, uri: Option<&str>) -> Vec<Track> {
+    let mut all = Vec::new();
+    let mut offset = 0;
+    while let Ok((tracks, more)) = muestra::tracks(record, offset) {
+        all.extend(tracks);
+        if !more || uri.is_none_or(|u| all.iter().any(|t| t.uri == u)) {
+            break;
+        }
+        offset += crate::api::PAGE;
+    }
+    all
+}
+
 /// Letra inventada de la demostración: una con tiempos, una sin ellos y una que falta.
 pub fn demo_lyrics(uri: &str) -> Option<Lyrics> {
     match uri {
         "demo:luz" => Some(Lyrics::Synced(parse_lrc(include_str!("../../assets/demo/luz.lrc")))),
         "demo:rio" => Some(Lyrics::Plain(include_str!("../../assets/demo/rio.txt").trim().into())),
-        "demo:nav" => Some(Lyrics::Missing),
+        // Ninguna canción de muestra sale a buscar letra a la red.
+        _ if uri.starts_with("demo:") => Some(Lyrics::Missing),
         _ => None,
     }
 }
@@ -64,7 +90,81 @@ pub fn load_css() {
     }
 }
 
-pub fn window(app: &gtk::Application, sala: &sala::Sala) -> gtk::ApplicationWindow {
+/// Los dos cuartos comparten fondo, barra superior y aviso. `spotify`: con la cuenta de verdad.
+pub fn window(app: &gtk::Application, sala: &sala::Sala, coleccion: &Coleccion, spotify: bool) -> gtk::ApplicationWindow {
+    let stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(300)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .vexpand(true)
+        .build();
+    stack.add_named(sala.body(), Some("sala"));
+    stack.add_named(coleccion.root(), Some("coleccion"));
+
+    let [room, shelf] = ["Sala", "Colección"].map(|name| {
+        let button = gtk::ToggleButton::builder().label(name).valign(gtk::Align::Center).build();
+        button.add_css_class("room");
+        button
+    });
+    room.set_active(true);
+    shelf.set_group(Some(&room));
+    let rooms = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    rooms.append(&room);
+    rooms.append(&shelf);
+
+    let pill = Pastilla::new(sala, {
+        let room = room.clone();
+        move || {
+            room.set_active(true);
+            // La pastilla desaparece: el foco no puede quedarse en ella.
+            room.grab_focus();
+        }
+    });
+    let (target, other, shown) = (stack.clone(), coleccion.clone(), pill.clone());
+    shelf.connect_toggled(move |shelf| {
+        let away = shelf.is_active();
+        target.set_visible_child_name(if away { "coleccion" } else { "sala" });
+        shown.set_away(away);
+        if away {
+            other.enter();
+        }
+    });
+    let (source, other, shown) = (sala.clone(), coleccion.clone(), pill.clone());
+    sala.connect_changed(move || {
+        other.set_playing(source.current().map(|t| t.uri));
+        shown.update();
+    });
+
+    let spotify_button = sala::flat(SPOTIFY, "Abrir en Spotify", 32, 21);
+    spotify_button.set_visible(spotify);
+    let source = sala.clone();
+    spotify_button.connect_clicked(move |_| source.open_spotify(true));
+    let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    end.append(&spotify_button);
+    end.append(&gtk::WindowControls::new(gtk::PackType::End));
+    let bar = gtk::CenterBox::new();
+    bar.add_css_class("topbar");
+    bar.set_start_widget(Some(&rooms));
+    bar.set_center_widget(Some(pill.root()));
+    bar.set_end_widget(Some(&end));
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.append(&gtk::WindowHandle::builder().child(&bar).build());
+    column.append(&stack);
+    // La columna va encima del fondo y no cuenta para el tamaño mínimo:
+    // así la ventana puede encogerse aunque la portada esté grande.
+    let root = gtk::Overlay::builder().child(sala.background()).build();
+    root.add_overlay(&column);
+    root.add_overlay(sala.toast());
+
+    let other = coleccion.clone();
+    sala.background().connect_resize(move |_, width, height| {
+        let other = other.clone();
+        // No se pueden pedir tamaños nuevos a media asignación.
+        gtk::glib::idle_add_local_once(move || other.fit(width, height));
+    });
+
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Spoty")
@@ -72,31 +172,51 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala) -> gtk::ApplicationWind
         .default_height(760)
         .width_request(720)
         .height_request(560)
-        .child(sala.root())
+        .child(&root)
         .build();
     window.add_css_class("spoty");
-    // Barra de título invisible: conserva sombra y esquinas, y la barra propia vive en la Sala.
+    // Barra de título invisible: conserva sombra y esquinas, y la barra propia vive dentro.
     window.set_titlebar(Some(&gtk::Box::builder().visible(false).build()));
     sala.attach(&window);
-    // Fase de burbuja: un campo de texto con el foco se queda con su "l".
+    let shown = pill.clone();
+    window.connect_suspended_notify(move |_| shown.update());
+    let other = coleccion.clone();
+    window.connect_close_request(move |_| {
+        other.cancel_login();
+        gtk::glib::Propagation::Proceed
+    });
+
+    // Fase de burbuja: un campo de texto con el foco se queda con sus teclas.
     let keys = gtk::EventControllerKey::new();
-    let target = sala.clone();
+    let (target, other) = (sala.clone(), coleccion.clone());
     keys.connect_key_pressed(move |keys, key, _, modifiers| {
-        let shortcut = gtk::gdk::ModifierType::CONTROL_MASK
-            | gtk::gdk::ModifierType::ALT_MASK
-            | gtk::gdk::ModifierType::SUPER_MASK;
-        let typing = keys
+        use gtk::gdk::{Key, ModifierType};
+        let away = shelf.is_active();
+        if away
+            && (key == Key::Escape || (key == Key::Left && modifiers.contains(ModifierType::ALT_MASK)))
+            && other.back()
+        {
+            return gtk::glib::Propagation::Stop;
+        }
+        let shortcut = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+        let focus = keys
             .widget()
             .and_downcast::<gtk::Window>()
-            .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
-            .is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
+            .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
+        let typing = focus.as_ref().is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
         if modifiers.intersects(shortcut) || typing {
             return gtk::glib::Propagation::Proceed;
         }
+        // Botones, repisa y canciones usan el espacio para lo suyo; el cuarto en el que ya se está, no.
+        let uses_space = focus.is_some_and(|f| {
+            let here = f.has_css_class("room") && f.state_flags().contains(gtk::StateFlags::CHECKED);
+            !here && (f.is::<gtk::Button>() || f.ancestor(gtk::ListBase::static_type()).is_some())
+        });
         match key {
-            gtk::gdk::Key::l | gtk::gdk::Key::L => target.toggle_lyrics(),
-            gtk::gdk::Key::Up => target.step_volume(true),
-            gtk::gdk::Key::Down => target.step_volume(false),
+            Key::space if !uses_space => target.send(Command::PlayPause),
+            Key::l | Key::L if !away => target.toggle_lyrics(),
+            Key::Up if !away => target.step_volume(true),
+            Key::Down if !away => target.step_volume(false),
             _ => return gtk::glib::Propagation::Proceed,
         }
         gtk::glib::Propagation::Stop
