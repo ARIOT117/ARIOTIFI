@@ -59,7 +59,6 @@ pub fn tracks(record: &Record, offset: u32) -> Result<(Vec<Track>, bool), ApiErr
     api()?.tracks(record, offset)
 }
 
-#[allow(dead_code)] // Lo usará Buscar (Tarea 7).
 pub fn search(q: &str) -> Result<Vec<Track>, ApiError> {
     api()?.search(q)
 }
@@ -69,7 +68,6 @@ pub fn play_in(record: &Record, track_uri: Option<&str>) -> Result<(), ApiError>
     api()?.play_in(record, track_uri)
 }
 
-#[allow(dead_code)] // Lo usará la Sala (Tarea 7).
 pub fn last_played() -> Result<Option<Track>, ApiError> {
     api()?.last_played()
 }
@@ -265,7 +263,6 @@ impl Api<'_> {
         Ok((found.collect(), text(&page, "next").is_some()))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn search(&self, q: &str) -> Result<Vec<Track>, ApiError> {
         // Spotify admite hasta 250 caracteres.
         let q: String = q.trim().chars().take(250).collect();
@@ -276,7 +273,6 @@ impl Api<'_> {
         Ok(found.get("tracks").map_or(&[][..], items).iter().filter_map(|t| track(t, None)).collect())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn last_played(&self) -> Result<Option<Track>, ApiError> {
         let recent = self.get("/me/player/recently-played?limit=1")?;
         Ok(items(&recent).iter().find_map(entry))

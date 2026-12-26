@@ -28,7 +28,6 @@ unsafe extern "C" {
 #[derive(Clone, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 pub enum Command {
-    #[allow(dead_code)] // Con dirección, para la colección y la búsqueda.
     Play(Option<String>),
     Pause,
     Next,

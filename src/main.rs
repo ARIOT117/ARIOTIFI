@@ -5,8 +5,10 @@ mod capture;
 mod color;
 mod covers;
 mod lyrics;
+mod mpris;
 mod paint;
 mod player;
+mod recall;
 mod settings;
 mod soloist;
 mod ui;
@@ -18,7 +20,9 @@ use soloist::{Problem, Soloist};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use recall::Recall;
+use ui::buscar::Buscar;
 use ui::coleccion::Coleccion;
 use ui::{Command, Repeat, Track, sala::Sala};
 
@@ -115,10 +119,23 @@ struct Real {
     player: Player,
     logged_in: bool,
     problem: Option<Problem>,
+    recall: Recall,
+    /// Cuándo se avisó la última orden fallida.
+    told: Option<Instant>,
 }
 
 fn epoch_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Una ráfaga de órdenes fallidas (volumen, salto) se avisa una sola vez.
+fn worth_telling(told: &mut Option<Instant>, now: Instant) -> bool {
+    // Lo que dura el aviso en pantalla.
+    let quiet = told.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(4));
+    if !quiet {
+        *told = Some(now);
+    }
+    !quiet
 }
 
 fn explain(problem: &Problem) -> &'static str {
@@ -148,8 +165,15 @@ impl Real {
                 }
             }
             Event::Volume(volume) => self.sala.reflect_volume(*volume),
-            Event::VolumeFailed => self.sala.volume_failed(),
-            Event::Error(detail) => eprintln!("Soloist: {detail}"),
+            Event::VolumeFailed => {
+                self.sala.volume_failed();
+                self.tell_failure();
+            }
+            // El detalle de Soloist no va a la pantalla.
+            Event::Error(detail) => {
+                eprintln!("Soloist: {detail}");
+                self.tell_failure();
+            }
             Event::Problem(problem) => {
                 if let Problem::Stopped(detail) = problem {
                     eprintln!("Soloist se detuvo: {detail}");
@@ -159,7 +183,17 @@ impl Real {
             _ => {}
         }
         self.player.apply(event, Instant::now(), epoch_ms());
+        let view = self.player.view(Instant::now(), epoch_ms());
+        if view.track.is_some() || view.playing {
+            self.recall.real();
+        }
         self.render();
+    }
+
+    fn tell_failure(&mut self) {
+        if worth_telling(&mut self.told, Instant::now()) {
+            self.sala.notify("Spotify no respondió. Intenta otra vez");
+        }
     }
 
     fn render(&self) {
@@ -177,7 +211,13 @@ impl Real {
         match view.track {
             // Un anuncio, o algo sin nombre.
             None if view.playing => nothing("Sonando en Spotify", false),
-            None => nothing("Nada suena todavía", true),
+            None => match self.recall.track() {
+                Some(last) => {
+                    self.sala.set_modes(view.shuffle, view.repeat);
+                    self.sala.show_last(last);
+                }
+                None => nothing("Nada suena todavía", true),
+            },
             track => {
                 self.sala.set_modes(view.shuffle, view.repeat);
                 self.sala.show(track, view.playing, view.position_ms);
@@ -186,14 +226,16 @@ impl Real {
     }
 }
 
-/// Conecta la Sala con Soloist. Lo que arranque queda en `running` hasta cerrar.
-fn connect_spotify(sala: &Sala, running: &Rc<RefCell<Option<Soloist>>>) {
+/// Conecta la Sala y Buscar con Soloist. Lo que arranque queda en `running` hasta cerrar.
+fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Soloist>>>) {
     sala.enable_spotify();
     let real = Rc::new(RefCell::new(Real {
         sala: sala.clone(),
         player: Player::default(),
         logged_in: false,
         problem: None,
+        recall: Recall::default(),
+        told: None,
     }));
     let (events, incoming) = async_channel::unbounded();
     match soloist::start(soloist::Config::standard(ui::sala::saved_volume()), events) {
@@ -209,9 +251,39 @@ fn connect_spotify(sala: &Sala, running: &Rc<RefCell<Option<Soloist>>>) {
         }
     });
 
+    // Sin sesión o con error se queda la Sala vacía, sin aviso.
+    let target = real.clone();
+    glib::spawn_future_local(async move {
+        if let Ok(Ok(found)) = gio::spawn_blocking(api::last_played).await {
+            target.borrow_mut().recall.arrive(found);
+            target.borrow().render();
+        }
+    });
+
+    let (soloist, state) = (running.clone(), real.clone());
+    buscar.connect_play(move |_, uri| {
+        let mut real = state.borrow_mut();
+        let soloist = soloist.borrow();
+        if let Some(problem) = &real.problem {
+            return Err(explain(problem));
+        }
+        let Some(soloist) = soloist.as_ref().filter(|_| real.logged_in) else {
+            return Err("Conectando con Spotify…");
+        };
+        real.player.play(uri).into_iter().for_each(|order| soloist.send(order));
+        Ok(())
+    });
+
     let running = running.clone();
     sala.connect_command(move |command| {
-        let orders = real.borrow_mut().player.request(command, Instant::now(), epoch_ms());
+        let orders = {
+            let mut real = real.borrow_mut();
+            // Lo que se ve es lo último que sonó: la flor lo pone.
+            match (command, real.recall.track().map(|t| t.uri.clone())) {
+                (Command::PlayPause, Some(uri)) => real.player.play(&uri),
+                _ => real.player.request(command, Instant::now(), epoch_ms()),
+            }
+        };
         match running.borrow().as_ref() {
             Some(soloist) => orders.into_iter().for_each(|order| soloist.send(order)),
             None => real.borrow().sala.volume_failed(),
@@ -265,7 +337,8 @@ fn main() -> glib::ExitCode {
             return;
         }
         let sala = Sala::new();
-        let (coleccion, window) = if demo {
+        let buscar = Buscar::new(demo);
+        let (coleccion, window, foco) = if demo {
             let state = Rc::new(RefCell::new(Demo::new()));
             state.borrow().show(&sala, 78_000);
             let (target, shared) = (sala.clone(), state.clone());
@@ -274,6 +347,12 @@ fn main() -> glib::ExitCode {
                 let position = demo.apply(command, target.position_ms());
                 demo.show(&target, position);
             });
+            let (target, shared) = (sala.clone(), state.clone());
+            buscar.connect_play(move |tracks, uri| {
+                shared.borrow_mut().play(tracks.to_vec(), Some(uri));
+                shared.borrow().show(&target, 0);
+                Ok(())
+            });
             let target = sala.clone();
             let coleccion = Coleccion::new(true, move |record, uri, done| {
                 let tracks = ui::demo_tracks_of(&record, uri.as_deref());
@@ -281,8 +360,8 @@ fn main() -> glib::ExitCode {
                 state.borrow().show(&target, 0);
                 done();
             });
-            let window = ui::window(app, &sala, &coleccion, false);
-            (coleccion, window)
+            let (window, foco) = ui::window(app, &sala, &coleccion, &buscar, false);
+            (coleccion, window, foco)
         } else {
             let target = sala.clone();
             let coleccion = Coleccion::new(false, move |record, uri, done| {
@@ -297,18 +376,19 @@ fn main() -> glib::ExitCode {
                     }
                 });
             });
-            let window = ui::window(app, &sala, &coleccion, true);
-            connect_spotify(&sala, &soloist);
+            let (window, foco) = ui::window(app, &sala, &coleccion, &buscar, true);
+            connect_spotify(&sala, &buscar, &soloist);
             room.replace(Some(sala.clone()));
-            (coleccion, window)
+            (coleccion, window, foco)
         };
         window.present();
         // Sin foco inicial: el espacio pausa en vez de pulsar el primer botón.
         gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        mpris::run(&sala, &window, demo);
         #[cfg(debug_assertions)]
-        capture::run(&window, &sala, &coleccion);
+        capture::run(&window, &sala, &coleccion, &foco);
         #[cfg(not(debug_assertions))]
-        drop(coleccion);
+        drop((coleccion, foco));
     });
     // GTK no conoce --demo, así que no recibe los argumentos.
     let code = app.run_with_args::<&str>(&[]);
@@ -323,6 +403,15 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_of_failed_orders_is_told_once() {
+        let (mut told, start) = (None, Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let shown: Vec<bool> = [0, 100, 200, 3900].map(|ms| worth_telling(&mut told, at(ms))).into();
+        assert_eq!(shown, [true, false, false, false]);
+        assert!(worth_telling(&mut told, at(4100)));
+    }
 
     #[test]
     fn demo_controls() {

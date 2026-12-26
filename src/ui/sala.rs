@@ -6,6 +6,7 @@ use crate::{color, covers, paint, settings};
 use gtk::prelude::*;
 use gtk::{accessible, gdk, gio, glib};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -40,7 +41,11 @@ struct Inner {
     images: [gtk::Image; 2],
     /// La portada en chico, para la pastilla.
     thumb: RefCell<Option<gdk::Texture>>,
-    changed: RefCell<Option<Rc<dyn Fn()>>>,
+    changed: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// La portada en disco y de qué dirección es; las de muestra no tienen.
+    art: RefCell<Option<(String, PathBuf)>>,
+    /// En Foco: la misma Sala, más grande.
+    focus: Cell<bool>,
     blank: gtk::DrawingArea,
     details: gtk::Box,
     bars: gtk::DrawingArea,
@@ -48,6 +53,10 @@ struct Inner {
     artist: gtk::Label,
     progress: gtk::Box,
     wave: gtk::DrawingArea,
+    previous: gtk::Button,
+    next: gtk::Button,
+    /// Se ve lo último que sonó: no hay nada activo que mover.
+    resting: Cell<bool>,
     elapsed: gtk::Label,
     total: gtk::Label,
     shuffle: gtk::Button,
@@ -186,7 +195,7 @@ fn dominant(texture: &gdk::Texture) -> String {
 }
 
 /// La página de la canción, solo si el identificador es limpio.
-fn spotify_url(uri: &str) -> Option<String> {
+pub fn spotify_url(uri: &str) -> Option<String> {
     let id = uri.strip_prefix("spotify:track:")?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
         .then(|| format!("https://open.spotify.com/track/{id}"))
@@ -299,6 +308,10 @@ impl Sala {
         controls.append(&repeat);
         controls.append(&lyrics_button);
 
+        // Lo que Foco esconde cuando no se toca nada.
+        progress.add_css_class("chrome");
+        controls.add_css_class("chrome");
+
         let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
         details.set_margin_start(32);
         details.set_margin_end(32);
@@ -336,6 +349,7 @@ impl Sala {
         content.set_valign(gtk::Align::Center);
         content.set_hexpand(true);
         content.set_margin_bottom(20);
+        content.add_css_class("content");
         // Sin recorte: la sombra de la portada sale de la pila.
         let stage = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
@@ -379,6 +393,8 @@ impl Sala {
             images,
             thumb: RefCell::default(),
             changed: RefCell::default(),
+            art: RefCell::default(),
+            focus: Cell::new(false),
             blank,
             details,
             bars,
@@ -386,6 +402,9 @@ impl Sala {
             artist,
             progress,
             wave,
+            previous: previous.clone(),
+            next: next.clone(),
+            resting: Cell::new(false),
             elapsed,
             total,
             shuffle,
@@ -453,14 +472,31 @@ impl Sala {
 
     /// Avisa cuando cambia lo que suena o su portada.
     pub fn connect_changed(&self, f: impl Fn() + 'static) {
-        self.0.changed.replace(Some(Rc::new(f)));
+        self.0.changed.borrow_mut().push(Rc::new(f));
     }
 
     fn changed(&self) {
-        let f = self.0.changed.borrow().clone();
-        if let Some(f) = f {
-            f();
-        }
+        let all = self.0.changed.borrow().clone();
+        all.iter().for_each(|f| f());
+    }
+
+    pub fn modes(&self) -> (bool, Repeat) {
+        (self.0.shuffle_on.get(), self.0.repeat_mode.get())
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.0.volume.get().shown
+    }
+
+    /// El archivo de la portada de la canción que se ve.
+    pub fn art(&self) -> Option<PathBuf> {
+        let wanted = self.0.track.borrow().as_ref()?.cover_url.clone()?;
+        self.0.art.borrow().as_ref().filter(|(url, _)| *url == wanted).map(|(_, path)| path.clone())
+    }
+
+    pub(super) fn set_focus_mode(&self, on: bool) {
+        self.0.focus.set(on);
+        self.relayout();
     }
 
     pub fn current(&self) -> Option<Track> {
@@ -530,12 +566,21 @@ impl Sala {
         let before = volume.shown;
         change(&mut volume);
         self.0.volume.set(volume);
-        volume.shown != before
+        let moved = volume.shown != before;
+        if moved {
+            self.changed();
+        }
+        moved
     }
 
     pub fn step_volume(&self, up: bool) {
         let now = self.0.volume.get().shown;
         let volume = if up { now.saturating_add(VOLUME_STEP).min(100) } else { now.saturating_sub(VOLUME_STEP) };
+        self.choose_volume(volume);
+    }
+
+    /// Lo pide el usuario: se ve al instante y se manda.
+    pub fn choose_volume(&self, volume: u8) {
         self.change_volume(|v| v.touch(volume, Instant::now()));
         self.show_volume();
         self.send(Command::Volume(volume));
@@ -603,7 +648,23 @@ impl Sala {
     }
 
     pub fn show(&self, track: Option<&Track>, playing: bool, position_ms: u64) {
+        self.present(track, playing, position_ms, false);
+    }
+
+    /// Lo último que sonó, en pausa: solo la flor lo pone.
+    pub fn show_last(&self, track: &Track) {
+        self.present(Some(track), false, 0, true);
+    }
+
+    pub fn resting(&self) -> bool {
+        self.0.resting.get()
+    }
+
+    fn present(&self, track: Option<&Track>, playing: bool, position_ms: u64, resting: bool) {
         let ui = &self.0;
+        ui.resting.set(resting);
+        ui.previous.set_sensitive(!resting);
+        ui.next.set_sensitive(!resting);
         let had_track = ui.track.replace(track.cloned()).is_some();
         ui.stage.set_visible(track.is_some());
         if let Some(t) = track {
@@ -623,7 +684,7 @@ impl Sala {
             ui.ended.set(false);
         }
         // Con duración desconocida no hay adónde saltar.
-        ui.wave.set_sensitive(ui.duration.get() > 0);
+        ui.wave.set_sensitive(!resting && ui.duration.get() > 0);
 
         if let Some(t) = track {
             ui.title.set_label(&t.title);
@@ -792,20 +853,27 @@ impl Sala {
         glib::spawn_future_local(async move {
             let address = url.clone();
             let loaded = gio::spawn_blocking(move || {
-                let texture = match demo_cover(&address) {
-                    Some(png) => gdk::Texture::from_bytes(&glib::Bytes::from_static(png)),
-                    None => gdk::Texture::from_filename(covers::fetch(&address)?),
-                }
-                .ok()?;
+                let (texture, file) = match demo_cover(&address) {
+                    Some(png) => (gdk::Texture::from_bytes(&glib::Bytes::from_static(png)), None),
+                    None => {
+                        let file = covers::fetch(&address)?;
+                        (gdk::Texture::from_filename(&file), Some(file))
+                    }
+                };
+                let texture = texture.ok()?;
                 let palette = palette(&dominant(&texture));
                 let thumb = shrink(texture.clone(), 60);
-                Some((texture, thumb, palette))
+                Some((texture, thumb, palette, file))
             })
             .await
             .ok()
             .flatten();
             // Si mientras tanto cambió la canción, esta portada ya no sirve.
             if sala.0.cover.borrow_mut().arrive(&url) {
+                let loaded = loaded.map(|(texture, thumb, palette, file)| {
+                    sala.0.art.replace(file.map(|file| (url, file)));
+                    (texture, thumb, palette)
+                });
                 sala.show_cover(loaded);
             }
         });
@@ -955,7 +1023,10 @@ impl Sala {
         self.0.wave.add_controller(keys);
     }
 
-    pub(super) fn send(&self, command: Command) {
+    pub fn send(&self, command: Command) {
+        if self.resting() && needs_a_player(command) {
+            return;
+        }
         let f = self.0.command.borrow().clone();
         if let Some(f) = f {
             f(command);
@@ -1106,16 +1177,31 @@ impl Sala {
         let narrow = width < WIDE;
         let split = lyrics_on && !narrow;
         let left = if split { (width / 2).max(LEFT) } else { width };
-        // 330 px es lo que ocupan la barra, los textos, la onda y los controles.
-        let cover = (height - 330).min(left - 96).clamp(180, 640);
+        let focus = ui.focus.get();
+        // En pantallas de 1440 o más, las letras de Foco crecen otro paso.
+        let large = focus && height >= 1200;
+        if let Some(window) = ui.window.upgrade() {
+            if large {
+                window.add_css_class("large");
+            } else {
+                window.remove_css_class("large");
+            }
+        }
+        // 330 px es lo que ocupan la barra, los textos, la onda y los controles; en Foco las letras piden más.
+        let cover = if focus {
+            (height * 3 / 5).min(height - 390).min(left - 160).clamp(180, 960)
+        } else {
+            (height - 330).min(left - 96).clamp(180, 640)
+        };
         for image in &ui.images {
             image.set_pixel_size(cover);
         }
         ui.blank.set_content_width(cover);
         ui.blank.set_content_height(cover);
-        let line = (cover * 13 / 10).clamp(520, 760).min(left - 64);
+        let line = (cover * 13 / 10).clamp(520, if focus { 1100 } else { 760 }).min(left - 64);
         ui.progress.set_size_request(line, -1);
-        ui.title.set_max_width_chars((left - 64) / 24);
+        let glyph = if large { 42 } else if focus { 34 } else { 24 };
+        ui.title.set_max_width_chars((left - 64) / glyph);
 
         let letra = ui.letra.root();
         let staged = letra.parent().as_ref() == Some(ui.stage.upcast_ref());
@@ -1143,7 +1229,8 @@ impl Sala {
             // El ancho se queda fijo aunque esté oculta, para que la entrada solo deslice.
             let column = width - (width / 2).max(LEFT) - 56;
             // En pantallas anchas el texto no se pega a la portada: se centra en su mitad.
-            let spare = (column - 600).max(0);
+            let widest = if large { 1100 } else if focus { 820 } else { 600 };
+            let spare = (column - widest).max(0);
             letra.set_size_request(column - spare, -1);
             letra.set_halign(gtk::Align::Fill);
             letra.set_margin_start(8 + spare / 2);
@@ -1159,9 +1246,26 @@ impl Sala {
     }
 }
 
+/// Lo que no sirve mientras se ve lo último que sonó.
+fn needs_a_player(command: Command) -> bool {
+    matches!(command, Command::Next | Command::Previous | Command::Seek(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{just_ended, played, spotify_url};
+
+    #[test]
+    fn resting_only_the_flower_and_the_modes_work() {
+        use super::needs_a_player;
+        use crate::ui::Command;
+        for command in [Command::Next, Command::Previous, Command::Seek(1)] {
+            assert!(needs_a_player(command));
+        }
+        for command in [Command::PlayPause, Command::Shuffle, Command::Repeat, Command::Volume(1)] {
+            assert!(!needs_a_player(command));
+        }
+    }
 
     #[test]
     fn unknown_duration_neither_fills_the_wave_nor_ends() {

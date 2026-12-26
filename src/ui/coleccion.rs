@@ -364,6 +364,13 @@ impl Coleccion {
         ui.root.set_visible_child_name("notice");
     }
 
+    /// Desde Buscar: la pantalla de entrada, salvo que ya se esté entrando.
+    pub fn show_login(&self) {
+        if self.0.cancel.borrow().is_none() {
+            self.ask_login(None);
+        }
+    }
+
     fn ask_login(&self, error: Option<AuthError>) {
         // La siguiente visita vuelve a preguntar por la sesión.
         self.0.loaded_at.set(None);

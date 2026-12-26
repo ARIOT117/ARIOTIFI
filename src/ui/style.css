@@ -3,14 +3,15 @@ window.spoty.csd { border-radius: 22px; }
 window.spoty.maximized, window.spoty.fullscreen { border-radius: 0; }
 
 .topbar { padding: 12px 14px 0 18px; min-height: 36px; }
-button.room {
+button.room, button.find {
   min-width: 0; min-height: 0; padding: 4px 8px; border: 0; border-radius: 99px;
   background: none; box-shadow: none; outline: none;
   font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, .55);
 }
 button.room:checked { color: #ffffff; }
-button.room:hover { background: rgba(255, 255, 255, .1); }
-button.room:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }
+button.find { font-weight: 600; }
+button.room:hover, button.find:hover { background: rgba(255, 255, 255, .1); }
+button.room:focus-visible, button.find:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }
 .topbar windowcontrols button, .topbar windowcontrols image { color: #ffffff; }
 
 .cover, .covers { border-radius: 16px; }
@@ -87,3 +88,32 @@ listview.songs > row:focus-visible { outline: 2px solid rgba(255, 255, 255, .7);
 .row { min-height: 52px; padding: 0 12px; }
 .row .time { color: rgba(255, 255, 255, .58); }
 .row.playing .song { font-weight: 800; }
+
+/* Buscar: una capa sobre el cuarto. */
+.scrim { background: rgba(0, 0, 0, .72); }
+.finder { padding: 14px; border-radius: 22px; background: #111114; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
+.finder entry {
+  min-height: 56px; padding: 0 12px; border: 0; border-radius: 16px; box-shadow: none; outline: none;
+  background: rgba(255, 255, 255, .07); color: #ffffff; caret-color: #ffffff; font-size: 24px; font-weight: 600;
+}
+.finder entry:focus-within { outline: 2px solid rgba(255, 255, 255, .4); outline-offset: -2px; }
+.finder entry placeholder { color: rgba(255, 255, 255, .45); }
+list.results { background: none; }
+list.results > row { padding: 0; background: none; border-radius: 16px; outline: none; }
+list.results > row:hover { background: rgba(255, 255, 255, .08); }
+list.results > row:selected { background: rgba(255, 255, 255, .14); }
+list.results .row { min-height: 52px; padding: 0 10px; }
+list.results .time { color: rgba(255, 255, 255, .58); }
+
+/* Foco: la Sala en grande; barra, onda y controles se van si nadie toca nada. */
+.topbar, .chrome { transition: opacity 250ms ease; }
+window.spoty.idle .topbar, window.spoty.idle .chrome { opacity: 0; }
+/* Con la barra y los controles escondidos, la portada y los textos quedan al centro. */
+window.focus .content { padding-top: 64px; }
+window.focus .title { font-size: 56px; letter-spacing: -1.2px; }
+window.focus .artist { font-size: 26px; }
+window.focus .lyrics label.line { font-size: 44px; }
+window.focus .lyrics.narrow label.line { font-size: 28px; }
+window.focus.large .title { font-size: 72px; }
+window.focus.large .artist { font-size: 34px; }
+window.focus.large .lyrics label.line { font-size: 58px; }

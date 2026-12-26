@@ -28,6 +28,16 @@ pub fn list(error: &ApiError) -> String {
     }
 }
 
+pub fn search(error: &ApiError) -> String {
+    match error {
+        ApiError::NeedsLogin => "Entra a tu cuenta para buscar".into(),
+        ApiError::Offline => "Sin internet. No pude buscar".into(),
+        ApiError::Wait(s) => wait(*s),
+        ApiError::NotAllowed => "Spotify no deja buscar desde Spoty".into(),
+        ApiError::Other(detail) => format!("No pude buscar: {detail}"),
+    }
+}
+
 pub fn play(error: &ApiError) -> String {
     match error {
         ApiError::NeedsLogin => "Entra a tu cuenta para reproducir".into(),

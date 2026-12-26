@@ -1,5 +1,7 @@
+pub mod buscar;
 pub mod coleccion;
 mod disco;
+pub mod foco;
 pub mod letra;
 mod muestra;
 mod pastilla;
@@ -8,13 +10,15 @@ pub mod sala;
 pub mod textos;
 
 use crate::lyrics::{Lyrics, parse_lrc};
+use buscar::Buscar;
 use coleccion::Coleccion;
+use foco::Foco;
 use gtk::prelude::*;
 use pastilla::Pastilla;
 
 const SPOTIFY: &str = include_str!("../../assets/icons/spoty-spotify-symbolic.svg");
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Track {
     pub uri: String,
     pub title: String,
@@ -90,8 +94,14 @@ pub fn load_css() {
     }
 }
 
-/// Los dos cuartos comparten fondo, barra superior y aviso. `spotify`: con la cuenta de verdad.
-pub fn window(app: &gtk::Application, sala: &sala::Sala, coleccion: &Coleccion, spotify: bool) -> gtk::ApplicationWindow {
+/// Los dos cuartos comparten fondo, barra superior, Buscar y aviso. `spotify`: con la cuenta de verdad.
+pub fn window(
+    app: &gtk::Application,
+    sala: &sala::Sala,
+    coleccion: &Coleccion,
+    buscar: &Buscar,
+    spotify: bool,
+) -> (gtk::ApplicationWindow, Foco) {
     let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .transition_duration(300)
@@ -140,7 +150,12 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala, coleccion: &Coleccion, 
     spotify_button.set_visible(spotify);
     let source = sala.clone();
     spotify_button.connect_clicked(move |_| source.open_spotify(true));
+    let find = gtk::Button::builder().label("Buscar  /").valign(gtk::Align::Center).build();
+    find.add_css_class("find");
+    let opened = buscar.clone();
+    find.connect_clicked(move |_| opened.open());
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    end.append(&find);
     end.append(&spotify_button);
     end.append(&gtk::WindowControls::new(gtk::PackType::End));
     let bar = gtk::CenterBox::new();
@@ -156,7 +171,16 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala, coleccion: &Coleccion, 
     // así la ventana puede encogerse aunque la portada esté grande.
     let root = gtk::Overlay::builder().child(sala.background()).build();
     root.add_overlay(&column);
+    root.add_overlay(buscar.root());
     root.add_overlay(sala.toast());
+    // Con Buscar abierto, el tabulador no se va a lo que quedó detrás.
+    let behind = column.clone();
+    buscar.root().connect_visible_notify(move |finder| behind.set_can_focus(!finder.is_visible()));
+    let (other, button) = (coleccion.clone(), shelf.clone());
+    buscar.connect_login(move || {
+        button.set_active(true);
+        other.show_login();
+    });
 
     let other = coleccion.clone();
     sala.background().connect_resize(move |_, width, height| {
@@ -186,41 +210,70 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala, coleccion: &Coleccion, 
         gtk::glib::Propagation::Proceed
     });
 
+    let foco = Foco::new(&window, &column, sala, buscar, [&room, &shelf]);
+
     // Fase de burbuja: un campo de texto con el foco se queda con sus teclas.
     let keys = gtk::EventControllerKey::new();
     let (target, other) = (sala.clone(), coleccion.clone());
+    let (finder, focused) = (buscar.clone(), foco.clone());
     keys.connect_key_pressed(move |keys, key, _, modifiers| {
         use gtk::gdk::{Key, ModifierType};
-        let away = shelf.is_active();
-        if away
-            && (key == Key::Escape || (key == Key::Left && modifiers.contains(ModifierType::ALT_MASK)))
-            && other.back()
-        {
-            return gtk::glib::Propagation::Stop;
-        }
-        let shortcut = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
-        let focus = keys
-            .widget()
-            .and_downcast::<gtk::Window>()
-            .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
-        let typing = focus.as_ref().is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
-        if modifiers.intersects(shortcut) || typing {
-            return gtk::glib::Propagation::Proceed;
-        }
-        // Botones, repisa y canciones usan el espacio para lo suyo; el cuarto en el que ya se está, no.
-        let uses_space = focus.is_some_and(|f| {
-            let here = f.has_css_class("room") && f.state_flags().contains(gtk::StateFlags::CHECKED);
-            !here && (f.is::<gtk::Button>() || f.ancestor(gtk::ListBase::static_type()).is_some())
-        });
         match key {
-            Key::space if !uses_space => target.send(Command::PlayPause),
-            Key::l | Key::L if !away => target.toggle_lyrics(),
-            Key::Up if !away => target.step_volume(true),
-            Key::Down if !away => target.step_volume(false),
-            _ => return gtk::glib::Propagation::Proceed,
+            // Con Buscar abierto no se entra a Foco por debajo.
+            Key::F11 if finder.is_open() => {}
+            Key::F11 => focused.toggle(),
+            // Primero se cierra Buscar; después, Foco.
+            Key::Escape if finder.is_open() => finder.close(),
+            Key::Escape if focused.is_on() => focused.leave(true),
+            Key::k | Key::K if modifiers.contains(ModifierType::CONTROL_MASK) => finder.open(),
+            _ if finder.is_open() => return gtk::glib::Propagation::Proceed,
+            _ => return room_key(keys, key, modifiers, &target, &other, &shelf, &finder),
         }
         gtk::glib::Propagation::Stop
     });
     window.add_controller(keys);
-    window
+    (window, foco)
+}
+
+/// Las teclas de los cuartos.
+fn room_key(
+    keys: &gtk::EventControllerKey,
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+    target: &sala::Sala,
+    other: &Coleccion,
+    shelf: &gtk::ToggleButton,
+    finder: &Buscar,
+) -> gtk::glib::Propagation {
+    use gtk::gdk::{Key, ModifierType};
+    let away = shelf.is_active();
+    if away
+        && (key == Key::Escape || (key == Key::Left && modifiers.contains(ModifierType::ALT_MASK)))
+        && other.back()
+    {
+        return gtk::glib::Propagation::Stop;
+    }
+    let shortcut = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+    let focus = keys
+        .widget()
+        .and_downcast::<gtk::Window>()
+        .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
+    let typing = focus.as_ref().is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
+    if modifiers.intersects(shortcut) || typing {
+        return gtk::glib::Propagation::Proceed;
+    }
+    // Botones, repisa y canciones usan el espacio para lo suyo; el cuarto en el que ya se está, no.
+    let uses_space = focus.is_some_and(|f| {
+        let here = f.has_css_class("room") && f.state_flags().contains(gtk::StateFlags::CHECKED);
+        !here && (f.is::<gtk::Button>() || f.ancestor(gtk::ListBase::static_type()).is_some())
+    });
+    match key {
+        Key::slash | Key::KP_Divide => finder.open(),
+        Key::space if !uses_space => target.send(Command::PlayPause),
+        Key::l | Key::L if !away => target.toggle_lyrics(),
+        Key::Up if !away => target.step_volume(true),
+        Key::Down if !away => target.step_volume(false),
+        _ => return gtk::glib::Propagation::Proceed,
+    }
+    gtk::glib::Propagation::Stop
 }

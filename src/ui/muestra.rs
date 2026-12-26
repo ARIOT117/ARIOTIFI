@@ -47,6 +47,26 @@ pub fn library() -> Result<Vec<Record>, ApiError> {
     Ok((0..500).map(record).collect())
 }
 
+/// Búsqueda sobre la biblioteca inventada.
+pub fn search(q: &str) -> Result<Vec<Track>, ApiError> {
+    #[cfg(debug_assertions)]
+    match std::env::var("SPOTY_SEARCH").as_deref() {
+        Ok("entrar") => return Err(ApiError::NeedsLogin),
+        Ok("error") => return Err(ApiError::Offline),
+        Ok("espera") => return Err(ApiError::Wait(7)),
+        _ => {}
+    }
+    let q = q.trim().to_lowercase();
+    let mut found = super::demo_tracks_of(&library()?[3], None);
+    found.extend(super::demo_tracks_of(&library()?[0], None));
+    found.retain(|t| t.title.to_lowercase().contains(&q) || t.artist.to_lowercase().contains(&q));
+    for (i, track) in found.iter_mut().enumerate() {
+        track.cover_url = Some(format!("demo:{}#s{i}", COVERS[i % COVERS.len()]));
+    }
+    found.truncate(10);
+    Ok(found)
+}
+
 pub fn tracks(record: &Record, offset: u32) -> Result<(Vec<Track>, bool), ApiError> {
     let n: usize = record.id.parse().unwrap_or(0);
     let total = match record.kind {

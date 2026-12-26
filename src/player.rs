@@ -324,6 +324,14 @@ impl Player {
         }
     }
 
+    /// Una canción por su dirección. Lo tocado antes era de otra: se suelta.
+    pub fn play(&mut self, uri: &str) -> Vec<soloist::Command> {
+        use soloist::Command as Order;
+        (self.hold.playing, self.hold.seek) = (None, None);
+        let play = Order::Play(Some(uri.into()));
+        if self.truth.active { vec![play] } else { vec![Order::Activate, play] }
+    }
+
     /// Traduce lo que pide la Sala a órdenes y lo adelanta en la vista.
     pub fn request(&mut self, command: ui::Command, now: Instant, epoch_ms: u64) -> Vec<soloist::Command> {
         use soloist::Command as Order;
@@ -527,6 +535,16 @@ mod tests {
         assert_eq!(player.request(ui::Command::Shuffle, t0, e), [Order::Shuffle(false)]);
         assert_eq!(player.request(ui::Command::Repeat, t0, e), [Order::Repeat(Repeat::All)]);
         assert!(player.request(ui::Command::Ended, t0, e).is_empty());
+    }
+
+    #[test]
+    fn a_song_by_uri_activates_only_an_idle_device() {
+        let now = Instant::now();
+        let mut player = Player::default();
+        let play = soloist::Command::Play(Some("spotify:track:a".into()));
+        assert_eq!(player.play("spotify:track:a"), [soloist::Command::Activate, play.clone()]);
+        player.apply(Event::Active(true), now, 0);
+        assert_eq!(player.play("spotify:track:a"), [play]);
     }
 
     #[test]

@@ -117,6 +117,23 @@ fn label(class: &str) -> gtk::Label {
     label
 }
 
+/// Fila de canción: algo delante, título y artista, y la duración.
+pub(super) fn song_row(lead: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label) {
+    let (title, artist) = (label("song"), label("secondary"));
+    let names = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    names.set_valign(gtk::Align::Center);
+    names.append(&title);
+    names.append(&artist);
+    let time = gtk::Label::builder().xalign(1.0).width_chars(8).build();
+    time.add_css_class("time");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    row.add_css_class("row");
+    row.append(lead);
+    row.append(&names);
+    row.append(&time);
+    (row, title, artist, time)
+}
+
 /// La página del disco, solo si el identificador es limpio.
 fn record_url(record: &Record) -> Option<String> {
     let kind = match record.kind {
@@ -271,18 +288,7 @@ impl Disco {
         factory.connect_setup(move |_, item| {
             let (Some(ui), Some(item)) = (weak.upgrade(), item.downcast_ref::<gtk::ListItem>()) else { return };
             let mark = gtk::DrawingArea::builder().content_width(17).content_height(13).valign(gtk::Align::Center).build();
-            let (title, artist) = (label("song"), label("secondary"));
-            let names = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            names.set_valign(gtk::Align::Center);
-            names.append(&title);
-            names.append(&artist);
-            let time = gtk::Label::builder().xalign(1.0).width_chars(8).build();
-            time.add_css_class("time");
-            let child = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-            child.add_css_class("row");
-            child.append(&mark);
-            child.append(&names);
-            child.append(&time);
+            let (child, title, artist, time) = song_row(&mark);
             item.set_child(Some(&child));
             let row = Rc::new(Row { child, mark, title, artist, time, uri: RefCell::default(), duration: Cell::new(0) });
             let (weak_ui, weak_row) = (Rc::downgrade(&ui), Rc::downgrade(&row));

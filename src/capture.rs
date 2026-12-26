@@ -4,8 +4,12 @@
 // `SPOTY_CLICK=Colección,#3,Pausar` pulsa esos botones (por etiqueta o ayuda; `#n` abre el
 // disco n de la repisa) y `SPOTY_FOCUS=n` avanza el foco n veces. `SPOTY_ROUNDS=n` mide en vez de capturar:
 // recorre la repisa ida y vuelta n veces.
+//
+// Para Buscar y Foco: `SPOTY_FOCO=1` entra a Foco antes de los clics, `SPOTY_QUERY=texto` escribe en
+// Buscar, `SPOTY_WAIT=ms` espera antes de capturar y `SPOTY_FRAMES=s` cuenta cuadros y CPU durante s segundos.
 
 use crate::ui::coleccion::Coleccion;
+use crate::ui::foco::Foco;
 use crate::ui::sala::Sala;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -17,11 +21,12 @@ async fn wait(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
 
-pub fn run(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion) {
+pub fn run(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion, foco: &Foco) {
     let var = |name| std::env::var(name).unwrap_or_default();
     let shot = std::env::var_os("SPOTY_SHOT");
     let rounds: u32 = var("SPOTY_ROUNDS").parse().unwrap_or(0);
-    if shot.is_none() && rounds == 0 {
+    let seconds: u64 = var("SPOTY_FRAMES").parse().unwrap_or(0);
+    if shot.is_none() && rounds == 0 && seconds == 0 {
         return;
     }
     if let Some((w, h)) = var("SPOTY_SIZE").split_once('x') {
@@ -30,9 +35,13 @@ pub fn run(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion) 
         // Broadway finge un monitor de 1024x768; el mínimo sí se respeta por encima de eso.
         window.set_size_request(w, h);
     }
-    let (window, sala, coleccion) = (window.clone(), sala.clone(), coleccion.clone());
+    let (window, sala, coleccion, foco) = (window.clone(), sala.clone(), coleccion.clone(), foco.clone());
     glib::spawn_future_local(async move {
         wait(900).await;
+        if var("SPOTY_FOCO") == "1" {
+            foco.toggle();
+            wait(900).await;
+        }
         for name in var("SPOTY_CLICK").split(',').filter(|n| !n.is_empty()) {
             match name.strip_prefix('#').and_then(|n| n.parse().ok()) {
                 Some(position) => coleccion.open(position),
@@ -43,6 +52,15 @@ pub fn run(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion) 
             }
             wait(900).await;
         }
+        if let Some(entry) = find_entry(window.upcast_ref()).filter(|_| !var("SPOTY_QUERY").is_empty()) {
+            entry.set_text(&var("SPOTY_QUERY"));
+            wait(900).await;
+        }
+        if seconds > 0 {
+            count(&window, &sala, seconds).await;
+            window.close();
+            return;
+        }
         if rounds > 0 {
             measure(&window, &sala, &coleccion, rounds).await;
             window.close();
@@ -52,7 +70,8 @@ pub fn run(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion) 
             window.child_focus(gtk::DirectionType::TabForward);
             gtk::prelude::GtkWindowExt::set_focus_visible(&window, true);
         }
-        wait(900).await;
+        wait(900 + var("SPOTY_WAIT").parse().unwrap_or(0)).await;
+        println!("{}x{}, clases: {:?}", window.width(), window.height(), window.css_classes());
         if let Some(path) = shot {
             save(&window, &path);
         }
@@ -145,6 +164,40 @@ async fn measure(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Colec
             at(1.0),
         );
     }
+}
+
+/// Cuadros pintados y tiempo de procesador mientras no se toca nada.
+async fn count(window: &gtk::ApplicationWindow, sala: &Sala, seconds: u64) {
+    let cpu = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or_default().split_whitespace().collect();
+        // utime y stime, en centésimas de segundo.
+        fields.iter().skip(11).take(2).filter_map(|f| f.parse::<u64>().ok()).sum::<u64>()
+    };
+    // Que terminen las transiciones y se escondan los controles.
+    wait(4000).await;
+    let Some(clock) = window.frame_clock() else { return };
+    let frames = Rc::new(std::cell::Cell::new(0u32));
+    let painted = frames.clone();
+    clock.connect_paint(move |_| painted.set(painted.get() + 1));
+    let before = cpu();
+    wait(seconds * 1000).await;
+    println!(
+        "{seconds} s: {} cuadros, CPU {:.1} % de un núcleo, animando: {}, PSS {} MiB",
+        frames.get(),
+        (cpu() - before) as f64 / seconds as f64,
+        sala.animating(),
+        memory()
+    );
+}
+
+fn find_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
+    if !widget.is_mapped() {
+        return None;
+    }
+    widget.downcast_ref::<gtk::Entry>().cloned().or_else(|| {
+        std::iter::successors(widget.first_child(), |w| w.next_sibling()).find_map(|w| find_entry(&w))
+    })
 }
 
 fn find_button(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {

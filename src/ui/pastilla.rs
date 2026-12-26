@@ -17,6 +17,7 @@ struct Inner {
     open: gtk::Button,
     play_face: gtk::DrawingArea,
     play: gtk::Button,
+    next: gtk::Button,
     line: gtk::DrawingArea,
     sala: Sala,
     /// Se está en otro cuarto.
@@ -83,6 +84,7 @@ impl Pastilla {
             open,
             play_face,
             play,
+            next: next.clone(),
             line,
             sala: sala.clone(),
             away: Cell::new(false),
@@ -143,6 +145,7 @@ impl Pastilla {
         let track = ui.sala.current();
         let shown = ui.away.get() && track.is_some();
         ui.root.set_visible(shown);
+        ui.next.set_sensitive(!ui.sala.resting());
         if let Some(t) = track.filter(|_| shown) {
             ui.title.set_label(&t.title);
             let name = format!("Ir a la Sala: {}", t.title);
