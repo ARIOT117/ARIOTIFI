@@ -5,13 +5,12 @@ use crate::lyrics::{Lyrics, parse_lrc};
 use gtk::prelude::*;
 
 #[derive(Clone)]
-#[allow(dead_code)] // `uri` y `album` los usan las tareas que hablan con Spotify.
 pub struct Track {
     pub uri: String,
     pub title: String,
     pub artist: String,
     pub album: String,
-    /// Ruta local de la portada, o `demo:nombre` para las incrustadas.
+    /// Dirección de la portada en Spotify, o `demo:nombre` para las incrustadas.
     pub cover_url: Option<String>,
     pub duration_ms: u64,
 }
@@ -35,8 +34,9 @@ pub fn demo_lyrics(uri: &str) -> Option<Lyrics> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Repeat {
+    #[default]
     Off,
     All,
     One,
@@ -51,6 +51,7 @@ pub enum Command {
     Shuffle,
     Repeat,
     Seek(u64),
+    Volume(u8),
     /// El avance llegó al final de la canción.
     Ended,
 }
@@ -89,10 +90,15 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala) -> gtk::ApplicationWind
             .and_downcast::<gtk::Window>()
             .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
             .is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
-        if !matches!(key, gtk::gdk::Key::l | gtk::gdk::Key::L) || modifiers.intersects(shortcut) || typing {
+        if modifiers.intersects(shortcut) || typing {
             return gtk::glib::Propagation::Proceed;
         }
-        target.toggle_lyrics();
+        match key {
+            gtk::gdk::Key::l | gtk::gdk::Key::L => target.toggle_lyrics(),
+            gtk::gdk::Key::Up => target.step_volume(true),
+            gtk::gdk::Key::Down => target.step_volume(false),
+            _ => return gtk::glib::Propagation::Proceed,
+        }
         gtk::glib::Propagation::Stop
     });
     window.add_controller(keys);

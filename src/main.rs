@@ -1,13 +1,20 @@
 mod color;
+mod covers;
 mod lyrics;
 mod paint;
+mod player;
 mod settings;
+mod soloist;
 mod ui;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use player::{Event, Player};
+use soloist::{Problem, Soloist};
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ui::{Command, Repeat, Track, sala::Sala};
 
 struct Demo {
@@ -49,6 +56,7 @@ impl Demo {
                 position
             }
             Command::Seek(ms) => ms,
+            Command::Volume(_) => position,
             Command::Shuffle => {
                 self.shuffle = !self.shuffle;
                 position
@@ -87,6 +95,142 @@ impl Demo {
     }
 }
 
+/// La Sala conectada a Soloist.
+struct Real {
+    sala: Sala,
+    player: Player,
+    logged_in: bool,
+    problem: Option<Problem>,
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn explain(problem: &Problem) -> &'static str {
+    match problem {
+        Problem::NotInstalled => "Falta instalar el reproductor de Spotify",
+        Problem::NoKey => "Falta la clave de Spotify para poder reproducir",
+        Problem::NotPaired => {
+            "Falta vincular Spoty. Abre Spotify en tu teléfono, entra a la lista de dispositivos y elige «Spoty»"
+        }
+        Problem::Expired => "El reproductor de Spotify caducó. Hay que actualizarlo",
+        Problem::Stopped(_) => "El reproductor de Spotify se detuvo. Cierra Spoty y vuelve a abrirlo",
+    }
+}
+
+impl Real {
+    fn handle(&mut self, event: Event) {
+        match &event {
+            Event::Auth { logged_in, .. } => {
+                self.logged_in = *logged_in;
+                if *logged_in && self.problem == Some(Problem::NotPaired) {
+                    self.problem = None;
+                }
+            }
+            Event::State(state) => {
+                if let Some(volume) = state.volume {
+                    self.sala.set_volume(volume);
+                }
+            }
+            Event::Volume(volume) => self.sala.reflect_volume(*volume),
+            Event::VolumeFailed => self.sala.volume_failed(),
+            Event::Error(detail) => eprintln!("Soloist: {detail}"),
+            Event::Problem(problem) => {
+                if let Problem::Stopped(detail) = problem {
+                    eprintln!("Soloist se detuvo: {detail}");
+                }
+                self.problem = Some(problem.clone());
+            }
+            _ => {}
+        }
+        self.player.apply(event, Instant::now(), epoch_ms());
+        self.render();
+    }
+
+    fn render(&self) {
+        let nothing = |text: &str, can_play| {
+            self.sala.set_empty(text, can_play);
+            self.sala.show(None, false, 0);
+        };
+        if let Some(problem) = &self.problem {
+            return nothing(explain(problem), false);
+        }
+        if !self.logged_in {
+            return nothing("Conectando con Spotify…", false);
+        }
+        let view = self.player.view(Instant::now(), epoch_ms());
+        match view.track {
+            // Un anuncio, o algo sin nombre.
+            None if view.playing => nothing("Sonando en Spotify", false),
+            None => nothing("Nada suena todavía", true),
+            track => {
+                self.sala.set_modes(view.shuffle, view.repeat);
+                self.sala.show(track, view.playing, view.position_ms);
+            }
+        }
+    }
+}
+
+/// Conecta la Sala con Soloist. Lo que arranque queda en `running` hasta cerrar.
+fn connect_spotify(sala: &Sala, running: &Rc<RefCell<Option<Soloist>>>) {
+    sala.enable_spotify();
+    let real = Rc::new(RefCell::new(Real {
+        sala: sala.clone(),
+        player: Player::default(),
+        logged_in: false,
+        problem: None,
+    }));
+    let (events, incoming) = async_channel::unbounded();
+    match soloist::start(soloist::Config::standard(ui::sala::saved_volume()), events) {
+        Ok(soloist) => _ = running.replace(Some(soloist)),
+        Err(problem) => real.borrow_mut().problem = Some(problem),
+    }
+    real.borrow().render();
+
+    let target = real.clone();
+    glib::spawn_future_local(async move {
+        while let Ok(event) = incoming.recv().await {
+            target.borrow_mut().handle(event);
+        }
+    });
+
+    let running = running.clone();
+    sala.connect_command(move |command| {
+        let orders = real.borrow_mut().player.request(command, Instant::now(), epoch_ms());
+        match running.borrow().as_ref() {
+            Some(soloist) => orders.into_iter().for_each(|order| soloist.send(order)),
+            None => real.borrow().sala.volume_failed(),
+        }
+        real.borrow().render();
+        // Si no llega confirmación, se vuelve a lo que diga Soloist.
+        let weak = Rc::downgrade(&real);
+        glib::timeout_add_local_once(player::HOLD, move || {
+            if let Some(real) = weak.upgrade() {
+                real.borrow().render();
+            }
+        });
+    });
+}
+
+// gtk-rs no envuelve esta función de GLib.
+unsafe extern "C" {
+    fn g_unix_signal_add(signal: i32, handler: unsafe extern "C" fn(*mut c_void) -> i32, data: *mut c_void) -> u32;
+}
+
+/// SIGHUP, SIGINT y SIGTERM salen por el mismo camino que cerrar la ventana.
+fn quit_on_signals(app: &gtk::Application) {
+    unsafe extern "C" fn quit(app: *mut c_void) -> i32 {
+        // Seguro: apunta a la aplicación que se dejó viva abajo y corre en su hilo.
+        unsafe { &*app.cast::<gtk::Application>() }.quit();
+        1
+    }
+    let app: *const gtk::Application = Box::leak(Box::new(app.clone()));
+    for signal in [1, 2, 15] {
+        unsafe { g_unix_signal_add(signal, quit, app.cast_mut().cast()) };
+    }
+}
+
 fn main() -> glib::ExitCode {
     let demo = std::env::args().any(|a| a == "--demo");
     let app = gtk::Application::builder().application_id("io.github.ariot117.Spoty").build();
@@ -94,7 +238,13 @@ fn main() -> glib::ExitCode {
         // La demostración no debe despertar a un Spoty ya abierto.
         app.set_flags(gio::ApplicationFlags::NON_UNIQUE);
     }
-    app.connect_startup(|_| ui::load_css());
+    app.connect_startup(|app| {
+        ui::load_css();
+        quit_on_signals(app);
+    });
+    let running: Rc<RefCell<Option<Soloist>>> = Rc::default();
+    let shown: Rc<RefCell<Option<Sala>>> = Rc::default();
+    let (soloist, room) = (running.clone(), shown.clone());
     app.connect_activate(move |app| {
         if let Some(window) = app.active_window() {
             window.present();
@@ -111,13 +261,22 @@ fn main() -> glib::ExitCode {
                 let position = demo.apply(command, target.position_ms());
                 demo.show(&target, position);
             });
+        } else {
+            connect_spotify(&sala, &soloist);
+            room.replace(Some(sala.clone()));
         }
         window.present();
         #[cfg(debug_assertions)]
         capture(&window);
     });
     // GTK no conoce --demo, así que no recibe los argumentos.
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if let Some(sala) = shown.take() {
+        sala.save_volume();
+    }
+    // Con la ventana ya cerrada, se espera a que Soloist termine.
+    drop(running.take());
+    code
 }
 
 /// Solo en compilación de depuración: con `SPOTY_SHOT=ruta.png` guarda la ventana y sale.
