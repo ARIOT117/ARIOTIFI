@@ -18,6 +18,7 @@ Este repositorio reúne el código que estaba instalado al preparar la entrega, 
 - Letras de LRCLIB, seguimiento de la línea actual, salto al pulsar un verso y estados de carga, instrumental o sin letra.
 - Reproducción, posición, volumen, aleatorio y repetición mediante MPRIS/D-Bus; temporizador, modo compacto y ajustes visuales.
 - Widget opcional **Flower Music** para el panel de GNOME 50, con portada y controles MPRIS: [instalación y configuración](widget/README.md).
+- Extensiones opcionales para GNOME 50: **Mensajes en el reloj** muestra los avisos de Firefox y Discord en el lugar de la hora, y **Súper esfuerzo** libera el equipo para jugar o exportar video: [instalación y uso](gnome/README.md).
 - Adaptación a ventanas pequeñas y respeto de la preferencia de movimiento reducido.
 
 No incluye el cliente de Spotify, contraseñas, cookies, tokens, preferencias privadas ni cachés de canciones. Las funciones de la cuenta siguen dependiendo de Spotify. Las letras requieren conexión y disponibilidad en LRCLIB.
@@ -31,6 +32,10 @@ Las imágenes son capturas reales guardadas durante el desarrollo, principalment
 El widget del panel también está incluido:
 
 ![Flower Music: píldora y desplegable](docs/capturas/widget/captura-aportada.png)
+
+Súper esfuerzo agrega un selector junto a "Limpiar" en el panel del reloj (captura de la sesión de prueba, con el tema de Ubuntu):
+
+![Selector Normal / Súper esfuerzo](docs/capturas/gnome/super-esfuerzo.png)
 
 ## Instalar
 
@@ -64,6 +69,7 @@ Abre **ARIOTIFI** desde el menú o ejecuta `~/.local/bin/spotify-personalizado`.
 | `VideoGlass/` | CSS y paleta del tema activo. |
 | `visualizer.py` | Servicio local de audio, letras y controles MPRIS, en `127.0.0.1:43891`. |
 | `widget/` | Flower Music: código y diseño del widget del panel, instalación y restauración opcionales. |
+| `gnome/` | Mensajes en el reloj y Súper esfuerzo: código, instalación y pruebas en una sesión aislada. |
 | `config/` | Configuración de ejemplo sin estado de respaldo, servicio y lanzador. |
 | `install.sh`, `apply.sh`, `revert.sh`, `scripts/` | Instalación, actualización y restauración para el usuario actual. |
 | `docs/capturas/` | Capturas reales del desarrollo, ventanas pequeñas y detalles de controles. |

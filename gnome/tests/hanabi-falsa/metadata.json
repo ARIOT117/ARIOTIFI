@@ -1,0 +1,6 @@
+{
+  "uuid": "hanabi-extension@jeffshee.github.io",
+  "name": "Hanabi falsa",
+  "description": "SOLO PRUEBAS: ocupa el uuid de Hanabi.",
+  "shell-version": ["50"]
+}

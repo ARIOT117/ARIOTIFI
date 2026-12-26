@@ -1,0 +1,7 @@
+{
+  "uuid": "super-esfuerzo@ariot117.github.io",
+  "name": "Súper esfuerzo",
+  "description": "Un selector en el panel del reloj que libera el equipo para jugar o exportar video.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.super-esfuerzo"
+}

@@ -1,0 +1,6 @@
+{
+  "uuid": "mensajes-reloj@ariot117.github.io",
+  "name": "Mensajes en el reloj",
+  "description": "Los mensajes de Firefox y Discord aparecen un momento en el lugar del reloj.",
+  "shell-version": ["50"]
+}

@@ -1,0 +1,14 @@
+.mensajes-reloj {
+    spacing: 6px;
+    padding: 0 12px;
+    /* 480 en total: max-width no cuenta el relleno. */
+    max-width: 456px;
+}
+
+.mensajes-reloj StIcon {
+    icon-size: 16px;
+}
+
+.mensajes-reloj-cuerpo {
+    font-weight: normal;
+}

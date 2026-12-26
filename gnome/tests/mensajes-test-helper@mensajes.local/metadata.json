@@ -1,0 +1,7 @@
+{
+  "uuid": "mensajes-test-helper@mensajes.local",
+  "name": "Mensajes test helper",
+  "description": "SOLO PRUEBAS: expone Eval y Screenshot por D-Bus en la sesión aislada.",
+  "shell-version": ["50"],
+  "session-modes": ["user", "unlock-dialog"]
+}

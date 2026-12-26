@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.super-esfuerzo" path="/org/gnome/shell/extensions/super-esfuerzo/">
+    <key name="super-esfuerzo" type="b"><default>false</default></key>
+    <key name="energia-previa" type="s"><default>''</default></key>
+    <key name="hanabi-previa" type="b"><default>false</default></key>
+    <key name="avisos-previos" type="b"><default>true</default></key>
+  </schema>
+</schemalist>
