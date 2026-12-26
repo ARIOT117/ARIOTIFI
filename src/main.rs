@@ -15,7 +15,7 @@ mod ui;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use player::{Event, Player};
+use player::{DjWait, Event, Player};
 use soloist::{Problem, Soloist};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -128,7 +128,13 @@ struct Real {
     recall: Recall,
     /// Cuándo se avisó la última orden fallida.
     told: Option<Instant>,
+    coleccion: Coleccion,
+    /// El DJ pedido que todavía no arranca.
+    dj: Option<DjWait>,
 }
+
+/// Cuánto se espera a que el DJ arranque antes de darlo por perdido.
+const DJ_WAIT: Duration = Duration::from_secs(10);
 
 fn epoch_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -205,6 +211,14 @@ impl Real {
                 eprintln!("Soloist: {detail}");
                 self.tell_failure();
             }
+            Event::PlayFailed(uri) => {
+                eprintln!("Soloist: no llegó la orden de poner {uri}");
+                if uri == api::DJ && self.dj.is_some() {
+                    self.dj_failed();
+                } else {
+                    self.tell_failure();
+                }
+            }
             Event::Problem(problem) => {
                 if let Problem::Stopped(detail) = problem {
                     eprintln!("Soloist se detuvo: {detail}");
@@ -218,7 +232,22 @@ impl Real {
         if view.track.is_some() || view.playing {
             self.recall.real();
         }
+        if self.dj.as_ref().is_some_and(|wait| wait.started(&view)) {
+            self.end_dj();
+        }
         self.render();
+    }
+
+    /// Deja de esperar al DJ: arrancó, falló o se tocó otra cosa.
+    fn end_dj(&mut self) {
+        if self.dj.take().is_some() {
+            self.coleccion.dj_done();
+        }
+    }
+
+    fn dj_failed(&mut self) {
+        self.end_dj();
+        self.sala.notify("Spotify no dejó abrir el DJ desde Spoty");
     }
 
     fn tell_failure(&mut self) {
@@ -343,8 +372,37 @@ fn fix(real: &Rc<RefCell<Real>>, running: &Rc<RefCell<Option<Soloist>>>, events:
     });
 }
 
-/// Conecta la Sala y Buscar con Soloist. Lo que arranque queda en `running` hasta cerrar.
-fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Soloist>>>) {
+/// Pide el DJ por el mismo camino que Buscar; la Web API no puede.
+fn play_dj(real: &Rc<RefCell<Real>>, running: &RefCell<Option<Soloist>>) {
+    let now = Instant::now();
+    {
+        let mut state = real.borrow_mut();
+        let soloist = running.borrow();
+        let Some(soloist) = soloist.as_ref().filter(|_| state.logged_in && state.problem.is_none()) else {
+            let text = state.problem.as_ref().map_or("Conectando con Spotify…", |p| ui::message(p).0);
+            state.coleccion.dj_done();
+            return state.sala.notify(text);
+        };
+        let wait = DjWait::new(&state.player.view(now, epoch_ms()), now);
+        state.dj = Some(wait);
+        state.player.play(api::DJ).into_iter().for_each(|order| soloist.send(order));
+    }
+    let weak = Rc::downgrade(real);
+    glib::timeout_add_local_once(DJ_WAIT, move || {
+        let Some(real) = weak.upgrade() else { return };
+        let mut state = real.borrow_mut();
+        // Una espera cancelada o ya sustituida no cuenta.
+        let Some(wait) = state.dj.as_ref().filter(|w| w.since == now) else { return };
+        if wait.started(&state.player.view(Instant::now(), epoch_ms())) {
+            state.end_dj();
+        } else {
+            state.dj_failed();
+        }
+    });
+}
+
+/// Conecta la Sala, Buscar y el DJ con Soloist. Lo que arranque queda en `running` hasta cerrar.
+fn connect_spotify(sala: &Sala, buscar: &Buscar, coleccion: &Coleccion, running: &Rc<RefCell<Option<Soloist>>>) {
     sala.enable_spotify();
     let real = Rc::new(RefCell::new(Real {
         sala: sala.clone(),
@@ -356,6 +414,8 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
         days: None,
         recall: Recall::default(),
         told: None,
+        coleccion: coleccion.clone(),
+        dj: None,
     }));
     let (events, incoming) = async_channel::unbounded();
     let problem = start_soloist(running, &events);
@@ -389,6 +449,15 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
     });
 
     let (soloist, state) = (running.clone(), real.clone());
+    coleccion.connect_dj(move |wanted| {
+        if wanted {
+            play_dj(&state, &soloist);
+        } else {
+            state.borrow_mut().dj = None;
+        }
+    });
+
+    let (soloist, state) = (running.clone(), real.clone());
     buscar.connect_play(move |_, uri| {
         let mut real = state.borrow_mut();
         let soloist = soloist.borrow();
@@ -398,6 +467,7 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
         let Some(soloist) = soloist.as_ref().filter(|_| real.logged_in) else {
             return Err("Conectando con Spotify…");
         };
+        real.end_dj();
         real.player.play(uri).into_iter().for_each(|order| soloist.send(order));
         Ok(())
     });
@@ -406,6 +476,9 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
     sala.connect_command(move |command| {
         let orders = {
             let mut real = real.borrow_mut();
+            if !matches!(command, Command::Volume(_) | Command::Ended) {
+                real.end_dj();
+            }
             // Lo que se ve es lo último que sonó: la flor lo pone.
             match (command, real.recall.track().map(|t| t.uri.clone())) {
                 (Command::PlayPause, Some(uri)) => real.player.play(&uri),
@@ -484,12 +557,20 @@ fn main() -> glib::ExitCode {
                 shared.borrow().show(&target, 0);
                 Ok(())
             });
-            let target = sala.clone();
+            let (target, shared) = (sala.clone(), state.clone());
             let coleccion = Coleccion::new(true, move |record, uri, _, done| {
                 let tracks = ui::demo_tracks_of(&record, uri.as_deref());
-                state.borrow_mut().play(tracks, uri.as_deref());
-                state.borrow().show(&target, 0);
+                shared.borrow_mut().play(tracks, uri.as_deref());
+                shared.borrow().show(&target, 0);
                 done();
+            });
+            let (target, shelf) = (sala.clone(), coleccion.clone());
+            coleccion.connect_dj(move |wanted| {
+                if wanted {
+                    state.borrow_mut().play(demo_tracks(), Some("demo:nav"));
+                    state.borrow().show(&target, 0);
+                    shelf.dj_done();
+                }
             });
             let (window, foco) = ui::window(app, &sala, &coleccion, &buscar, false);
             (coleccion, window, foco)
@@ -508,7 +589,7 @@ fn main() -> glib::ExitCode {
                 });
             });
             let (window, foco) = ui::window(app, &sala, &coleccion, &buscar, true);
-            connect_spotify(&sala, &buscar, &soloist);
+            connect_spotify(&sala, &buscar, &coleccion, &soloist);
             room.replace(Some(sala.clone()));
             (coleccion, window, foco)
         };

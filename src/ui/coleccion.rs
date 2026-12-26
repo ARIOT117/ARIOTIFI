@@ -5,6 +5,7 @@ use super::portadas::Covers;
 use super::{muestra, textos};
 use crate::api::{self, ApiError, Kind, Loaded, Record};
 use crate::auth::{self, AuthError};
+use crate::paint;
 use gtk::prelude::*;
 use gtk::{accessible, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -22,6 +23,7 @@ const GAP: i32 = 32;
 /// Avisa que la orden de reproducir ya se contestó.
 pub type Done = Box<dyn FnOnce()>;
 type Play = Box<dyn Fn(Record, Option<String>, Loaded, Done)>;
+type Dj = Box<dyn Fn(bool)>;
 
 /// Qué hace el botón de la pantalla de avisos.
 #[derive(Clone, Copy, PartialEq)]
@@ -115,6 +117,12 @@ struct Inner {
     pending: RefCell<Pending>,
     playing: RefCell<Option<String>>,
     play: Play,
+    /// Se pidió el DJ y todavía no contesta.
+    opening: Cell<bool>,
+    /// Su casilla, para volver a escribirla: GTK no reenlaza un objeto que no cambió.
+    dj_item: glib::WeakRef<gtk::ListItem>,
+    /// `true` pide el DJ; `false` avisa que se tocó otra cosa.
+    dj: RefCell<Option<Dj>>,
 }
 
 #[derive(Clone)]
@@ -229,6 +237,9 @@ impl Coleccion {
                 pending: RefCell::default(),
                 playing: RefCell::default(),
                 play: Box::new(on_play),
+                opening: Cell::new(false),
+                dj_item: glib::WeakRef::new(),
+                dj: RefCell::default(),
             }
         });
         let coleccion = Coleccion(inner);
@@ -453,24 +464,67 @@ impl Coleccion {
         let record = record.borrow::<Record>();
         let Some(tile) = self.tile(item) else { return };
         placeholder(&tile.placeholder, record.kind == Kind::Liked);
+        if record.uri == api::DJ {
+            self.0.dj_item.set(Some(item));
+            tile.placeholder.set_draw_func(|_, cr, width, height| {
+                let _ = paint::dj(cr, width.into(), height.into());
+            });
+        }
         tile.placeholder.queue_draw();
         self.0.covers.show(tile.place, &tile.image, record.cover_url.as_deref());
-        for (label, text) in [(&tile.title, &record.title), (&tile.subtitle, &record.subtitle)] {
+        let opening = record.uri == api::DJ && self.0.opening.get();
+        let subtitle = if opening { "Abriendo…" } else { record.subtitle.as_str() };
+        for (label, text) in [(&tile.title, record.title.as_str()), (&tile.subtitle, subtitle)] {
             // El renglón vacío se queda: todas las celdas miden lo mismo.
             label.set_label(text);
-            label.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
+            label.set_tooltip_text((!text.is_empty()).then_some(text));
         }
-        item.set_accessible_label(&format!("{} {}", record.title, record.subtitle));
+        item.set_accessible_label(&format!("{} {subtitle}", record.title));
     }
 
     pub fn open(&self, position: u32) {
         let ui = &self.0;
         let Some(record) = ui.store.item(position).and_downcast::<glib::BoxedAnyObject>() else { return };
+        // El DJ no tiene disco que abrir: se pide y ya.
+        if record.borrow::<Record>().uri == api::DJ {
+            if !ui.opening.get() {
+                self.set_opening(true);
+                self.tell_dj(true);
+            }
+            return;
+        }
+        if ui.opening.get() {
+            self.dj_done();
+            self.tell_dj(false);
+        }
         ui.opened.replace((record.borrow::<Record>().uri.clone(), position));
         ui.disco.open(&record.borrow::<Record>());
         self.mark();
         ui.root.set_visible_child_name("disc");
         ui.disco.focus();
+    }
+
+    pub fn connect_dj(&self, f: impl Fn(bool) + 'static) {
+        self.0.dj.replace(Some(Box::new(f)));
+    }
+
+    /// Libera la casilla del DJ.
+    pub fn dj_done(&self) {
+        self.set_opening(false);
+    }
+
+    fn tell_dj(&self, wanted: bool) {
+        if let Some(dj) = self.0.dj.borrow().as_ref() {
+            dj(wanted);
+        }
+    }
+
+    fn set_opening(&self, opening: bool) {
+        if self.0.opening.replace(opening) != opening
+            && let Some(item) = self.0.dj_item.upgrade()
+        {
+            self.bind(&item);
+        }
     }
 
     /// Del disco a la repisa, en el mismo lugar y con el mismo foco. `false` si no había disco.

@@ -148,6 +148,17 @@ pub fn liked(cr: &Context, w: f64, h: f64) -> Result<(), Error> {
     cr.fill()
 }
 
+/// El DJ: anillo verde sobre un cuadro azul.
+pub fn dj(cr: &Context, w: f64, h: f64) -> Result<(), Error> {
+    rounded(cr, 0.0, 0.0, w, h, 16.0);
+    cr.set_source_rgb(0.12, 0.20, 0.78);
+    cr.fill()?;
+    cr.arc(w / 2.0, h / 2.0, w * 0.24, 0.0, TAU);
+    cr.set_source_rgb(0.20, 0.86, 0.45);
+    cr.set_line_width(w * 0.09);
+    cr.stroke()
+}
+
 /// Las tres barritas; `seconds` es `None` cuando deben quedarse quietas.
 pub fn bars(cr: &Context, h: f64, seconds: Option<f64>, color: Rgb) -> Result<(), Error> {
     let k = h / 9.0;

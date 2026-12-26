@@ -257,6 +257,7 @@ fn sender(orders: mpsc::Receiver<Command>, port: Port, events: Events) {
         let port = *port.lock().expect("puerto");
         let sent = port.is_some_and(|port| deliver(port, &command).is_ok());
         let _ = match command {
+            Command::Play(Some(uri)) if !sent => events.send_blocking(Event::PlayFailed(uri)),
             Command::Volume(volume) if sent => events.send_blocking(Event::Volume(volume)),
             Command::Volume(volume) => events.send_blocking(Event::VolumeFailed(volume)),
             _ if !sent => events.send_blocking(Event::Error("la orden no llegó".into())),

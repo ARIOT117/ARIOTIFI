@@ -1,6 +1,7 @@
 // Mensajes de Soloist a estado, y lo que la ventana debe enseñar mientras Soloist confirma.
 // Todo lo que llega por el canal se trata como no confiable.
 
+use crate::api;
 use crate::soloist::{self, Problem};
 use crate::ui::{self, Repeat, Track};
 use serde_json::Value;
@@ -52,6 +53,8 @@ pub struct Playback {
     pub active: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
+    /// Uri de la lista o disco de donde sale lo que suena; puede faltar.
+    pub context: String,
 }
 
 pub enum Event {
@@ -66,6 +69,8 @@ pub enum Event {
     #[allow(dead_code)] // Lo usará la cola.
     Queue(Vec<Track>),
     Error(String),
+    /// No llegó la orden de poner esta dirección.
+    PlayFailed(String),
     /// Soloist se cayó; lo que sonaba ya no suena.
     Lost,
     Problem(Problem),
@@ -172,6 +177,7 @@ pub fn parse(json: &str) -> Event {
                 active: flag("is_active"),
                 shuffle,
                 repeat,
+                context: text(&v["context"]["uri"], MAX_TEXT),
             }))
         }
         Some("position_sync") => Event::Position(anchor(&v["position"])),
@@ -230,6 +236,31 @@ pub struct View<'a> {
     pub position_ms: u64,
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub context: &'a str,
+}
+
+/// Cómo estaba todo al pedir el DJ, para saber si de verdad arrancó.
+pub struct DjWait {
+    song: Option<String>,
+    context: String,
+    playing: bool,
+    pub since: Instant,
+}
+
+impl DjWait {
+    pub fn new(view: &View, since: Instant) -> DjWait {
+        let song = view.track.map(|t| t.uri.clone());
+        DjWait { song, context: view.context.into(), playing: view.playing, since }
+    }
+
+    /// Que suene algo no basta: tiene que ser del DJ, u otra cosa que no sea la lista anterior avanzando.
+    pub fn started(&self, view: &View) -> bool {
+        let song = view.track.map(|t| t.uri.as_str());
+        // Sin nombre es el DJ hablando.
+        let new_song = song != self.song.as_deref() || (song.is_none() && !self.playing);
+        let new_context = view.context.is_empty() || view.context != self.context;
+        view.playing && (view.context == api::DJ || (new_song && new_context))
+    }
 }
 
 /// Lo que se tocó y Soloist todavía no confirma.
@@ -270,7 +301,7 @@ impl Player {
                 self.hold = Hold::default();
             }
             // La orden falló: se vuelve a lo que dice Soloist.
-            Event::Error(_) => self.hold = Hold::default(),
+            Event::Error(_) | Event::PlayFailed(_) => self.hold = Hold::default(),
             Event::VolumeFailed(_) | Event::Problem(_) | Event::Queue(_) | Event::Ignored => {}
         }
         self.settle(now, epoch_ms);
@@ -325,6 +356,7 @@ impl Player {
                 .map_or_else(|| self.truth_position(epoch_ms), |p| clamp_position(p, duration)),
             shuffle: held(self.hold.shuffle, now).unwrap_or(self.truth.shuffle),
             repeat: held(self.hold.repeat, now).unwrap_or(self.truth.repeat),
+            context: &self.truth.context,
         }
     }
 
@@ -560,6 +592,40 @@ mod tests {
         assert_eq!(player.play("spotify:track:a"), [soloist::Command::Activate, play.clone()]);
         player.apply(Event::Active(true), now, 0);
         assert_eq!(player.play("spotify:track:a"), [play]);
+    }
+
+    #[test]
+    fn the_dj_talking_leaves_no_stale_song() {
+        let (mut player, t0) = (Player::default(), Instant::now());
+        player.apply(parse(STATE), t0, 0);
+        player.apply(parse(r#"{"type":"playback_state","status":"playing","item":{"uri":"spotify:media:x"}}"#), t0, 0);
+        let view = player.view(t0, 0);
+        assert!(view.playing && view.track.is_none() && view.context.is_empty());
+    }
+
+    #[test]
+    fn the_dj_counts_as_started_only_when_what_plays_changes() {
+        let t0 = Instant::now();
+        let started = |before: &str, after: &str| {
+            let mut player = Player::default();
+            player.apply(parse(before), t0, 0);
+            let wait = DjWait::new(&player.view(t0, 0), t0);
+            player.apply(parse(after), t0, 0);
+            wait.started(&player.view(t0, 0))
+        };
+        let next_song = STATE.replace("2JRo0", "otra0");
+        let dj = STATE.replace("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", api::DJ);
+        let talk = r#"{"type":"playback_state","status":"playing","item":{}}"#;
+        // Lo de antes sigue sonando, o su lista avanzó sola.
+        assert!(!started(STATE, STATE));
+        assert!(!started(STATE, &next_song));
+        assert!(!started("{}", "{}"));
+        assert!(started(STATE, &dj));
+        assert!(started(&dj, &dj));
+        assert!(started(STATE, talk));
+        assert!(started(r#"{"type":"playback_state","status":"idle"}"#, talk));
+        assert!(started(&STATE.replace("playing", "paused"), &next_song.replace("37i9d", "otro0")));
+        assert!(!started(&STATE.replace("playing", "paused"), STATE));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Biblioteca inventada de `--demo`: sin red ni sesión.
 
 use super::Track;
-use crate::api::{ApiError, Kind, PAGE, Record};
+use crate::api::{ApiError, DJ, Kind, PAGE, Record};
 
 const PLACES: [&str; 20] = [
     "Puerto", "Jardín", "Cuarto", "Río", "Nave", "Faro", "Patio", "Salón", "Marea", "Ladera", "Sierra", "Azotea",
@@ -44,7 +44,15 @@ pub fn library() -> Result<Vec<Record>, ApiError> {
             kind,
         }
     };
-    Ok((0..500).map(record).collect())
+    let mut records: Vec<_> = (0..500).map(record).collect();
+    records[1] = Record {
+        uri: DJ.into(),
+        title: "DJ".into(),
+        subtitle: "Toca para que elija".into(),
+        cover_url: None,
+        ..records[1].clone()
+    };
+    Ok(records)
 }
 
 /// Búsqueda sobre la biblioteca inventada.

@@ -39,6 +39,9 @@ pub struct Loaded {
     pub next: Option<u32>,
 }
 
+/// Playlist especial del DJ. Id conocido de memoria, sin verificar; la Web API no la entrega a apps personales.
+pub const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     Liked,
@@ -264,6 +267,14 @@ impl Api<'_> {
             cover_url: None,
             kind: Kind::Liked,
         }];
+        records.push(Record {
+            uri: DJ.into(),
+            id: String::new(),
+            title: "DJ".into(),
+            subtitle: "Toca para que elija".into(),
+            cover_url: None,
+            kind: Kind::Playlist,
+        });
         self.pages("/me/playlists?limit=50", |item| {
             records.extend(record(item, Kind::Playlist));
             true
@@ -525,12 +536,13 @@ mod tests {
             got,
             [
                 (Kind::Liked, "Canciones que te gustan", ""),
+                (Kind::Playlist, "DJ", "Toca para que elija"),
                 (Kind::Playlist, "Uno", "Ana"),
                 (Kind::Playlist, "Dos", ""),
                 (Kind::Album, "Disco", "Luz"),
             ]
         );
-        assert_eq!(records[3].cover_url.as_deref(), Some("https://i.scdn.co/image/a"));
+        assert_eq!(records[4].cover_url.as_deref(), Some("https://i.scdn.co/image/a"));
         assert_eq!(seen.len(), 3);
     }
 
