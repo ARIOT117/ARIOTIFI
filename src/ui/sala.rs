@@ -1,5 +1,6 @@
+use super::letra::Letra;
 use super::{Command, Repeat, Track, demo_cover};
-use crate::{color, paint};
+use crate::{color, paint, settings};
 use gtk::prelude::*;
 use gtk::{accessible, gdk, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -9,12 +10,17 @@ use std::time::{Duration, Instant};
 
 const FALLBACK: &str = "#BF94CC";
 const FADE: f64 = 0.35;
+/// Desde este ancho la letra va a la derecha; antes, toma el lugar de la portada.
+const WIDE: i32 = 900;
+/// Ancho mínimo de la columna izquierda: la fila de controles con sus márgenes.
+const LEFT: i32 = 552;
 
 const PREVIOUS: &str = include_str!("../../assets/icons/media-skip-backward-symbolic.svg");
 const NEXT: &str = include_str!("../../assets/icons/media-skip-forward-symbolic.svg");
 const SHUFFLE: &str = include_str!("../../assets/icons/media-playlist-shuffle-symbolic.svg");
 const REPEAT: &str = include_str!("../../assets/icons/media-playlist-repeat-symbolic.svg");
 const REPEAT_ONE: &str = include_str!("../../assets/icons/media-playlist-repeat-song-symbolic.svg");
+const LYRICS: &str = include_str!("../../assets/icons/spoty-lyrics-symbolic.svg");
 
 /// Fondo de arriba y de abajo.
 type Room = [paint::Rgb; 2];
@@ -41,6 +47,13 @@ struct Inner {
     play_button: gtk::Button,
     repeat: gtk::Button,
     empty: gtk::Label,
+    /// Lugar de la portada; en ventanas angostas también aloja la letra.
+    stage: gtk::Stack,
+    side: gtk::Revealer,
+    letra: Letra,
+    lyrics_button: gtk::Button,
+    lyrics_on: Cell<bool>,
+    track: RefCell<Option<Track>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     command: RefCell<Option<Rc<dyn Fn(Command)>>>,
 
@@ -221,6 +234,7 @@ impl Sala {
         let previous = control(PREVIOUS, "Anterior", 56, 34, gtk::AccessibleRole::Button);
         let next = control(NEXT, "Siguiente", 56, 34, gtk::AccessibleRole::Button);
         let repeat = control(REPEAT, "Repetir", 44, 24, gtk::AccessibleRole::ToggleButton);
+        let lyrics_button = control(LYRICS, "Mostrar letra", 44, 24, gtk::AccessibleRole::ToggleButton);
         previous.add_css_class("strong");
         next.add_css_class("strong");
         let play = gtk::DrawingArea::builder().content_width(92).content_height(92).build();
@@ -229,11 +243,14 @@ impl Sala {
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 18);
         controls.set_halign(gtk::Align::Center);
         controls.set_margin_top(10);
+        // Contrapeso del botón de letra: la flor se queda al centro.
+        controls.append(&gtk::Box::builder().width_request(44).build());
         controls.append(&shuffle);
         controls.append(&previous);
         controls.append(&play_button);
         controls.append(&next);
         controls.append(&repeat);
+        controls.append(&lyrics_button);
 
         let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
         details.set_margin_start(32);
@@ -248,15 +265,34 @@ impl Sala {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_valign(gtk::Align::Center);
-        content.set_vexpand(true);
+        content.set_hexpand(true);
         content.set_margin_bottom(20);
-        content.append(&covers);
+        // Sin recorte: la sombra de la portada sale de la pila.
+        let stage = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(300)
+            .overflow(gtk::Overflow::Visible)
+            .build();
+        stage.add_child(&covers);
+        content.append(&stage);
         content.append(&details);
         content.append(&empty);
 
+        let letra = Letra::new();
+        let side = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideLeft)
+            .transition_duration(300)
+            .hexpand(false)
+            .child(letra.root())
+            .build();
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.set_vexpand(true);
+        body.append(&content);
+        body.append(&side);
+
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.append(&handle);
-        column.append(&content);
+        column.append(&body);
         // La columna va encima del fondo y no cuenta para el tamaño mínimo:
         // así la ventana puede encogerse aunque la portada esté grande.
         let root = gtk::Overlay::builder().child(&background).build();
@@ -282,6 +318,13 @@ impl Sala {
             play_button,
             repeat,
             empty,
+            stage,
+            side,
+            letra,
+            lyrics_button,
+            // Empieza oculta.
+            lyrics_on: Cell::new(settings::read(&settings::path(), "lyrics").and_then(|v| v.as_bool()) == Some(true)),
+            track: RefCell::new(None),
             window: glib::WeakRef::new(),
             command: RefCell::new(None),
             cover_path: RefCell::new(None),
@@ -341,7 +384,14 @@ impl Sala {
 
     pub fn show(&self, track: Option<&Track>, playing: bool, position_ms: u64) {
         let ui = &self.0;
-        ui.covers.set_visible(track.is_some());
+        let had_track = ui.track.replace(track.cloned()).is_some();
+        ui.stage.set_visible(track.is_some());
+        if let Some(t) = track {
+            ui.letra.load(t, ui.lyrics_on.get());
+        }
+        if had_track != track.is_some() {
+            self.relayout();
+        }
         ui.details.set_visible(track.is_some());
         ui.empty.set_visible(track.is_none());
         ui.playing.set(playing && track.is_some());
@@ -375,6 +425,29 @@ impl Sala {
         self.sync();
     }
 
+    /// Muestra u oculta la letra y recuerda la elección.
+    pub fn toggle_lyrics(&self) {
+        let ui = &self.0;
+        let on = !ui.lyrics_on.get();
+        ui.lyrics_on.set(on);
+        if let Err(error) = settings::write(&settings::path(), "lyrics", on.into()) {
+            eprintln!("No se pudo guardar la preferencia: {error}");
+        }
+        if let Some(t) = ui.track.borrow().as_ref() {
+            ui.letra.load(t, on);
+        }
+        self.paint_modes();
+        self.relayout();
+        self.follow();
+    }
+
+    /// Oculta, en pausa o sin ventana a la vista, la letra no deja temporizadores.
+    fn follow(&self) {
+        let ui = &self.0;
+        let live = ui.lyrics_on.get() && ui.playing.get() && self.visible();
+        ui.letra.follow(self.position_ms(), live);
+    }
+
     pub fn set_modes(&self, shuffle: bool, repeat: Repeat) {
         let changed = self.0.shuffle_on.replace(shuffle) != shuffle;
         if self.0.repeat_mode.replace(repeat) != repeat || changed {
@@ -398,9 +471,12 @@ impl Sala {
             Repeat::One => "Repetir una canción",
         };
         let svg = if repeat == Repeat::One { REPEAT_ONE } else { REPEAT };
+        let lyrics_on = ui.lyrics_on.get();
+        let lyrics_name = if lyrics_on { "Ocultar letra" } else { "Mostrar letra" };
         for (button, svg, on, name) in [
             (&ui.shuffle, SHUFFLE, ui.shuffle_on.get(), "Aleatorio"),
             (&ui.repeat, svg, repeat != Repeat::Off, repeat_name),
+            (&ui.lyrics_button, LYRICS, lyrics_on, lyrics_name),
         ] {
             let face = button.child();
             if let Some(image) = face.as_ref().and_then(|f| f.first_child()).and_downcast::<gtk::Image>() {
@@ -554,6 +630,12 @@ impl Sala {
     }
 
     fn connect_input(&self, previous: &gtk::Button, next: &gtk::Button) {
+        let weak = Rc::downgrade(&self.0);
+        self.0.lyrics_button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                Sala(ui).toggle_lyrics();
+            }
+        });
         for (button, command) in [
             (&self.0.shuffle, Command::Shuffle),
             (previous, Command::Previous),
@@ -679,7 +761,9 @@ impl Sala {
             let weak = Rc::downgrade(&self.0);
             let id = glib::timeout_add_local(Duration::from_secs(1), move || {
                 weak.upgrade().map_or(glib::ControlFlow::Break, |ui| {
-                    Sala(ui).refresh();
+                    let sala = Sala(ui);
+                    sala.refresh();
+                    sala.follow();
                     glib::ControlFlow::Continue
                 })
             });
@@ -690,6 +774,7 @@ impl Sala {
             }
         }
         self.refresh();
+        self.follow();
         ui.play.queue_draw();
         ui.bars.queue_draw();
     }
@@ -728,19 +813,70 @@ impl Sala {
         }
     }
 
+    fn relayout(&self) {
+        let (width, height) = (self.0.background.width(), self.0.background.height());
+        if width > 0 {
+            self.layout(width, height);
+        }
+    }
+
     /// La portada crece o se encoge con la ventana; todo lo demás va debajo.
     fn layout(&self, width: i32, height: i32) {
         let ui = &self.0;
+        let lyrics_on = ui.lyrics_on.get() && ui.track.borrow().is_some();
+        let narrow = width < WIDE;
+        let split = lyrics_on && !narrow;
+        let left = if split { (width / 2).max(LEFT) } else { width };
         // 330 px es lo que ocupan la barra, los textos, la onda y los controles.
-        let cover = (height - 330).min(width - 96).clamp(180, 640);
+        let cover = (height - 330).min(left - 96).clamp(180, 640);
         for image in &ui.images {
             image.set_pixel_size(cover);
         }
         ui.blank.set_content_width(cover);
         ui.blank.set_content_height(cover);
-        let line = (cover * 13 / 10).clamp(520, 760).min(width - 64);
+        let line = (cover * 13 / 10).clamp(520, 760).min(left - 64);
         ui.progress.set_size_request(line, -1);
-        ui.title.set_max_width_chars((width - 64) / 24);
+        ui.title.set_max_width_chars((left - 64) / 24);
+
+        let letra = ui.letra.root();
+        let staged = letra.parent().as_ref() == Some(ui.stage.upcast_ref());
+        if narrow && !staged {
+            ui.side.set_child(None::<&gtk::Widget>);
+            ui.stage.add_child(letra);
+        } else if !narrow && staged {
+            ui.stage.remove(letra);
+            ui.side.set_child(Some(letra));
+        }
+        ui.letra.fit(narrow);
+        // Columna angosta: letra más chica para no partir cada renglón.
+        if !narrow && width < 1000 {
+            letra.add_css_class("tight");
+        } else {
+            letra.remove_css_class("tight");
+        }
+        if narrow {
+            letra.set_size_request((width - 64).min(640), cover);
+            letra.set_halign(gtk::Align::Center);
+            letra.set_margin_start(0);
+            letra.set_margin_end(0);
+            letra.set_margin_bottom(0);
+        } else {
+            // El ancho se queda fijo aunque esté oculta, para que la entrada solo deslice.
+            let column = width - (width / 2).max(LEFT) - 56;
+            // En pantallas anchas el texto no se pega a la portada: se centra en su mitad.
+            let spare = (column - 600).max(0);
+            letra.set_size_request(column - spare, -1);
+            letra.set_halign(gtk::Align::Fill);
+            letra.set_margin_start(8 + spare / 2);
+            letra.set_margin_end(48 + spare - spare / 2);
+            letra.set_margin_bottom(20);
+        }
+        if narrow && lyrics_on {
+            ui.stage.set_visible_child(letra);
+        } else {
+            ui.stage.set_visible_child(&ui.covers);
+        }
+        ui.side.set_reveal_child(split);
     }
 }
 

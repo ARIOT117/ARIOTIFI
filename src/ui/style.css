@@ -28,3 +28,19 @@ button.control:active, button.play:active { background: rgba(255, 255, 255, .16)
 button.control:focus-visible, button.play:focus-visible, .wave:focus-visible {
   outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px;
 }
+
+.lyrics { border-radius: 16px; outline: none; }
+.lyrics:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }
+.lyrics label.line { font-size: 30px; font-weight: 600; color: rgba(255, 255, 255, .64); }
+/* Más peso sin cambiar de fuente: el ancho de cada letra, y con él los renglones, no se mueve. */
+.lyrics label.line.now { color: #ffffff; text-shadow: .6px 0 #ffffff, -.6px 0 #ffffff; }
+.lyrics label.plain { font-size: 20px; font-weight: 500; line-height: 1.6; color: #ffffff; }
+.lyrics.tight label.line { font-size: 24px; }
+.lyrics.narrow label.line { font-size: 20px; }
+.lyrics label.message { font-size: 20px; font-weight: 500; color: rgba(255, 255, 255, .64); }
+button.retry {
+  padding: 8px 20px; border: 0; border-radius: 99px; box-shadow: none; outline: none;
+  background: rgba(255, 255, 255, .12); color: #ffffff; font-size: 13px; font-weight: 600;
+}
+button.retry:hover { background: rgba(255, 255, 255, .2); }
+button.retry:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }

@@ -1,5 +1,7 @@
 mod color;
+mod lyrics;
 mod paint;
+mod settings;
 mod ui;
 
 use gtk::prelude::*;

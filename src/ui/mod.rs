@@ -1,5 +1,7 @@
+pub mod letra;
 pub mod sala;
 
+use crate::lyrics::{Lyrics, parse_lrc};
 use gtk::prelude::*;
 
 #[derive(Clone)]
@@ -19,6 +21,16 @@ pub fn demo_cover(url: &str) -> Option<&'static [u8]> {
         "demo:luz" => Some(include_bytes!("../../assets/demo/luz.png")),
         "demo:rio" => Some(include_bytes!("../../assets/demo/rio.png")),
         "demo:nav" => Some(include_bytes!("../../assets/demo/nav.png")),
+        _ => None,
+    }
+}
+
+/// Letra inventada de la demostración: una con tiempos, una sin ellos y una que falta.
+pub fn demo_lyrics(uri: &str) -> Option<Lyrics> {
+    match uri {
+        "demo:luz" => Some(Lyrics::Synced(parse_lrc(include_str!("../../assets/demo/luz.lrc")))),
+        "demo:rio" => Some(Lyrics::Plain(include_str!("../../assets/demo/rio.txt").trim().into())),
+        "demo:nav" => Some(Lyrics::Missing),
         _ => None,
     }
 }
@@ -65,5 +77,24 @@ pub fn window(app: &gtk::Application, sala: &sala::Sala) -> gtk::ApplicationWind
     // Barra de título invisible: conserva sombra y esquinas, y la barra propia vive en la Sala.
     window.set_titlebar(Some(&gtk::Box::builder().visible(false).build()));
     sala.attach(&window);
+    // Fase de burbuja: un campo de texto con el foco se queda con su "l".
+    let keys = gtk::EventControllerKey::new();
+    let target = sala.clone();
+    keys.connect_key_pressed(move |keys, key, _, modifiers| {
+        let shortcut = gtk::gdk::ModifierType::CONTROL_MASK
+            | gtk::gdk::ModifierType::ALT_MASK
+            | gtk::gdk::ModifierType::SUPER_MASK;
+        let typing = keys
+            .widget()
+            .and_downcast::<gtk::Window>()
+            .and_then(|w| gtk::prelude::GtkWindowExt::focus(&w))
+            .is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>());
+        if !matches!(key, gtk::gdk::Key::l | gtk::gdk::Key::L) || modifiers.intersects(shortcut) || typing {
+            return gtk::glib::Propagation::Proceed;
+        }
+        target.toggle_lyrics();
+        gtk::glib::Propagation::Stop
+    });
+    window.add_controller(keys);
     window
 }
