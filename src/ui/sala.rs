@@ -1,0 +1,759 @@
+use super::{Command, Repeat, Track, demo_cover};
+use crate::{color, paint};
+use gtk::prelude::*;
+use gtk::{accessible, gdk, gio, glib};
+use std::cell::{Cell, RefCell};
+use std::f64::consts::TAU;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const FALLBACK: &str = "#BF94CC";
+const FADE: f64 = 0.35;
+
+const PREVIOUS: &str = include_str!("../../assets/icons/media-skip-backward-symbolic.svg");
+const NEXT: &str = include_str!("../../assets/icons/media-skip-forward-symbolic.svg");
+const SHUFFLE: &str = include_str!("../../assets/icons/media-playlist-shuffle-symbolic.svg");
+const REPEAT: &str = include_str!("../../assets/icons/media-playlist-repeat-symbolic.svg");
+const REPEAT_ONE: &str = include_str!("../../assets/icons/media-playlist-repeat-song-symbolic.svg");
+
+/// Fondo de arriba y de abajo.
+type Room = [paint::Rgb; 2];
+
+#[derive(Clone)]
+pub struct Sala(Rc<Inner>);
+
+struct Inner {
+    root: gtk::Overlay,
+    background: gtk::DrawingArea,
+    covers: gtk::Stack,
+    images: [gtk::Image; 2],
+    blank: gtk::DrawingArea,
+    details: gtk::Box,
+    bars: gtk::DrawingArea,
+    title: gtk::Label,
+    artist: gtk::Label,
+    progress: gtk::Box,
+    wave: gtk::DrawingArea,
+    elapsed: gtk::Label,
+    total: gtk::Label,
+    shuffle: gtk::Button,
+    play: gtk::DrawingArea,
+    play_button: gtk::Button,
+    repeat: gtk::Button,
+    empty: gtk::Label,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+    command: RefCell<Option<Rc<dyn Fn(Command)>>>,
+
+    cover_path: RefCell<Option<String>>,
+    accent: RefCell<String>,
+    shuffle_on: Cell<bool>,
+    repeat_mode: Cell<Repeat>,
+
+    color: Cell<Room>,
+    fade_from: Cell<Room>,
+    fade_to: Cell<Room>,
+    fade_since: Cell<Instant>,
+    fade: RefCell<Option<gtk::TickCallbackId>>,
+
+    playing: Cell<bool>,
+    duration: Cell<u64>,
+    base: Cell<u64>,
+    since: Cell<Instant>,
+    ended: Cell<bool>,
+
+    phase: Cell<f64>,
+    amplitude: Cell<f64>,
+    angle: Cell<f64>,
+    seconds: Cell<f64>,
+    last_frame: Cell<Instant>,
+    tick: RefCell<Option<gtk::TickCallbackId>>,
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+fn icon(svg: &str, color: &str) -> Option<gdk::Texture> {
+    // Se rasteriza a 96 px para que se vea nítido en pantallas densas.
+    let svg = svg
+        .replace("#bebebe", color)
+        .replacen("width=\"24\" height=\"24\"", "width=\"96\" height=\"96\"", 1);
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(svg.into_bytes())).ok()
+}
+
+fn control(svg: &str, name: &str, button: i32, pixels: i32, role: gtk::AccessibleRole) -> gtk::Button {
+    let image = gtk::Image::from_paintable(icon(svg, "#ffffff").as_ref());
+    image.set_pixel_size(pixels);
+    // El punto marca "activo" sin depender del color; el margen mantiene el icono al centro.
+    image.set_margin_top(8);
+    let dot = gtk::Label::builder()
+        .label("●")
+        .height_request(8)
+        .opacity(0.0)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    dot.add_css_class("dot");
+    let face = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    face.set_valign(gtk::Align::Center);
+    face.append(&image);
+    face.append(&dot);
+    let control = gtk::Button::builder()
+        .accessible_role(role)
+        .child(&face)
+        .tooltip_text(name)
+        .width_request(button)
+        .height_request(button)
+        .valign(gtk::Align::Center)
+        .build();
+    control.add_css_class("control");
+    control.update_property(&[accessible::Property::Label(name)]);
+    control
+}
+
+fn label(class: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .single_line_mode(true)
+        .build();
+    label.add_css_class(class);
+    label
+}
+
+fn parse_rgb(hex: &str) -> paint::Rgb {
+    let c = gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::WHITE);
+    (c.red().into(), c.green().into(), c.blue().into())
+}
+
+/// Fondo y acento que corresponden al color dominante de una portada.
+fn palette(dominant: &str) -> (Room, String) {
+    let (top, bottom) = color::room(dominant);
+    // Se compara contra el tono superior, que es el más claro.
+    let accent = color::lively(dominant)
+        .and_then(|vivid| color::accessible_accent(&vivid, &top))
+        .or_else(|| color::accessible_accent(FALLBACK, &top))
+        .unwrap_or_else(|| FALLBACK.into());
+    ([parse_rgb(&top), parse_rgb(&bottom)], accent)
+}
+
+/// Sin portada: el fondo base.
+fn bare_palette() -> (Room, String) {
+    ([parse_rgb("#050506"); 2], FALLBACK.into())
+}
+
+fn dominant(texture: &gdk::Texture) -> String {
+    let mut downloader = gdk::TextureDownloader::new(texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    color::dominant(&downloader.download_bytes().0)
+}
+
+/// Si toca avisar que la canción terminó; duración 0 es desconocida.
+fn just_ended(playing: bool, position: u64, duration: u64, already: bool) -> bool {
+    playing && !already && duration > 0 && position >= duration
+}
+
+impl Sala {
+    pub fn new() -> Sala {
+        let background = gtk::DrawingArea::new();
+
+        let room = gtk::Label::builder().label("Sala").halign(gtk::Align::Start).hexpand(true).build();
+        room.add_css_class("room");
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        bar.add_css_class("topbar");
+        bar.append(&room);
+        bar.append(&gtk::WindowControls::new(gtk::PackType::End));
+        let handle = gtk::WindowHandle::builder().child(&bar).build();
+
+        let images = [gtk::Image::new(), gtk::Image::new()];
+        let covers = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(350)
+            .halign(gtk::Align::Center)
+            .build();
+        // La sombra va en la pila: GtkStack recorta lo que sus hijos pintan fuera.
+        covers.add_css_class("covers");
+        // Va primero: es lo que se ve mientras no haya portada.
+        let blank = gtk::DrawingArea::builder().accessible_role(gtk::AccessibleRole::Img).build();
+        blank.update_property(&[accessible::Property::Label("Sin portada")]);
+        blank.set_draw_func(|_, cr, width, height| {
+            let _ = paint::note(cr, width.into(), height.into());
+        });
+        covers.add_child(&blank);
+        for image in &images {
+            image.add_css_class("cover");
+            image.set_overflow(gtk::Overflow::Hidden);
+            image.update_property(&[accessible::Property::Label("Portada")]);
+            covers.add_child(image);
+        }
+
+        let title = label("title");
+        title.set_margin_top(18);
+        let bars = gtk::DrawingArea::builder()
+            .content_width(17)
+            .content_height(13)
+            .valign(gtk::Align::Center)
+            .build();
+        let artist = label("artist");
+        let byline = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        byline.set_halign(gtk::Align::Center);
+        byline.append(&bars);
+        byline.append(&artist);
+
+        let wave = gtk::DrawingArea::builder()
+            .content_height(24)
+            .hexpand(true)
+            .focusable(true)
+            .accessible_role(gtk::AccessibleRole::Slider)
+            .cursor(&gdk::Cursor::from_name("pointer", None).expect("cursor del sistema"))
+            .build();
+        wave.add_css_class("wave");
+        wave.update_property(&[accessible::Property::Label("Progreso de la canción")]);
+
+        let [elapsed, total] = [1.0, 0.0].map(|xalign| {
+            let time = gtk::Label::builder().width_chars(5).xalign(xalign).build();
+            time.add_css_class("time");
+            time
+        });
+        let progress = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        progress.set_halign(gtk::Align::Center);
+        progress.set_margin_top(16);
+        progress.append(&elapsed);
+        progress.append(&wave);
+        progress.append(&total);
+
+        let shuffle = control(SHUFFLE, "Aleatorio", 44, 24, gtk::AccessibleRole::ToggleButton);
+        let previous = control(PREVIOUS, "Anterior", 56, 34, gtk::AccessibleRole::Button);
+        let next = control(NEXT, "Siguiente", 56, 34, gtk::AccessibleRole::Button);
+        let repeat = control(REPEAT, "Repetir", 44, 24, gtk::AccessibleRole::ToggleButton);
+        previous.add_css_class("strong");
+        next.add_css_class("strong");
+        let play = gtk::DrawingArea::builder().content_width(92).content_height(92).build();
+        let play_button = gtk::Button::builder().child(&play).valign(gtk::Align::Center).build();
+        play_button.add_css_class("play");
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+        controls.set_halign(gtk::Align::Center);
+        controls.set_margin_top(10);
+        controls.append(&shuffle);
+        controls.append(&previous);
+        controls.append(&play_button);
+        controls.append(&next);
+        controls.append(&repeat);
+
+        let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        details.set_margin_start(32);
+        details.set_margin_end(32);
+        details.append(&title);
+        details.append(&byline);
+        details.append(&progress);
+        details.append(&controls);
+
+        let empty = gtk::Label::new(Some("Nada suena todavía"));
+        empty.add_css_class("empty");
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_valign(gtk::Align::Center);
+        content.set_vexpand(true);
+        content.set_margin_bottom(20);
+        content.append(&covers);
+        content.append(&details);
+        content.append(&empty);
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.append(&handle);
+        column.append(&content);
+        // La columna va encima del fondo y no cuenta para el tamaño mínimo:
+        // así la ventana puede encogerse aunque la portada esté grande.
+        let root = gtk::Overlay::builder().child(&background).build();
+        root.add_overlay(&column);
+
+        let (color, accent) = bare_palette();
+        let sala = Sala(Rc::new(Inner {
+            root,
+            background,
+            covers,
+            images,
+            blank,
+            details,
+            bars,
+            title,
+            artist,
+            progress,
+            wave,
+            elapsed,
+            total,
+            shuffle,
+            play,
+            play_button,
+            repeat,
+            empty,
+            window: glib::WeakRef::new(),
+            command: RefCell::new(None),
+            cover_path: RefCell::new(None),
+            accent: RefCell::new(accent),
+            shuffle_on: Cell::new(false),
+            repeat_mode: Cell::new(Repeat::Off),
+            color: Cell::new(color),
+            fade_from: Cell::new(color),
+            fade_to: Cell::new(color),
+            fade_since: Cell::new(Instant::now()),
+            fade: RefCell::new(None),
+            playing: Cell::new(false),
+            duration: Cell::new(0),
+            base: Cell::new(0),
+            since: Cell::new(Instant::now()),
+            ended: Cell::new(false),
+            phase: Cell::new(0.0),
+            amplitude: Cell::new(0.0),
+            angle: Cell::new(0.0),
+            seconds: Cell::new(0.0),
+            last_frame: Cell::new(Instant::now()),
+            tick: RefCell::new(None),
+            timer: RefCell::new(None),
+        }));
+        sala.connect_drawing();
+        sala.connect_input(&previous, &next);
+        sala.paint_modes();
+        sala.show(None, false, 0);
+        sala
+    }
+
+    pub fn root(&self) -> &gtk::Overlay {
+        &self.0.root
+    }
+
+    pub fn connect_command(&self, f: impl Fn(Command) + 'static) {
+        self.0.command.replace(Some(Rc::new(f)));
+    }
+
+    /// Vigila si la ventana se ve, para no gastar cuadros cuando no.
+    pub fn attach(&self, window: &gtk::ApplicationWindow) {
+        self.0.window.set(Some(window));
+        let weak = Rc::downgrade(&self.0);
+        let sync = move || {
+            if let Some(inner) = weak.upgrade() {
+                Sala(inner).sync();
+            }
+        };
+        let s = sync.clone();
+        window.connect_map(move |_| s());
+        let s = sync.clone();
+        window.connect_unmap(move |_| s());
+        let s = sync.clone();
+        window.connect_suspended_notify(move |_| s());
+        window.settings().connect_gtk_enable_animations_notify(move |_| sync());
+    }
+
+    pub fn show(&self, track: Option<&Track>, playing: bool, position_ms: u64) {
+        let ui = &self.0;
+        ui.covers.set_visible(track.is_some());
+        ui.details.set_visible(track.is_some());
+        ui.empty.set_visible(track.is_none());
+        ui.playing.set(playing && track.is_some());
+        ui.duration.set(track.map_or(0, |t| t.duration_ms));
+        ui.base.set(position_ms.min(ui.duration.get()));
+        ui.since.set(Instant::now());
+        // Solo una posición anterior al final vuelve a armar el aviso.
+        if position_ms < ui.duration.get() {
+            ui.ended.set(false);
+        }
+        // Con duración desconocida no hay adónde saltar.
+        ui.wave.set_sensitive(ui.duration.get() > 0);
+
+        if let Some(t) = track {
+            ui.title.set_label(&t.title);
+            ui.artist.set_label(&t.artist);
+            ui.title.set_tooltip_text(Some(&t.title));
+            ui.artist.set_tooltip_text(Some(&t.artist));
+            ui.total.set_label(&paint::fmt_time(t.duration_ms));
+            // Otra canción puede ir por el mismo segundo: se fuerza a anunciar la duración nueva.
+            ui.elapsed.set_label("");
+        }
+        let name = if ui.playing.get() { "Pausar" } else { "Reproducir" };
+        ui.play_button.update_property(&[accessible::Property::Label(name)]);
+        ui.play_button.set_tooltip_text(Some(name));
+        self.load_cover(track.and_then(|t| t.cover_url.clone()));
+
+        ui.play.queue_draw();
+        ui.bars.queue_draw();
+        self.refresh();
+        self.sync();
+    }
+
+    pub fn set_modes(&self, shuffle: bool, repeat: Repeat) {
+        let changed = self.0.shuffle_on.replace(shuffle) != shuffle;
+        if self.0.repeat_mode.replace(repeat) != repeat || changed {
+            self.paint_modes();
+        }
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        let ui = &self.0;
+        let elapsed = if ui.playing.get() { ui.since.get().elapsed().as_millis() as u64 } else { 0 };
+        (ui.base.get() + elapsed).min(ui.duration.get())
+    }
+
+    fn paint_modes(&self) {
+        let ui = &self.0;
+        let accent = ui.accent.borrow();
+        let repeat = ui.repeat_mode.get();
+        let repeat_name = match repeat {
+            Repeat::Off => "Repetir",
+            Repeat::All => "Repetir todo",
+            Repeat::One => "Repetir una canción",
+        };
+        let svg = if repeat == Repeat::One { REPEAT_ONE } else { REPEAT };
+        for (button, svg, on, name) in [
+            (&ui.shuffle, SHUFFLE, ui.shuffle_on.get(), "Aleatorio"),
+            (&ui.repeat, svg, repeat != Repeat::Off, repeat_name),
+        ] {
+            let face = button.child();
+            if let Some(image) = face.as_ref().and_then(|f| f.first_child()).and_downcast::<gtk::Image>() {
+                image.set_paintable(icon(svg, if on { accent.as_str() } else { "#ffffff" }).as_ref());
+            }
+            if let Some(dot) = face.and_then(|f| f.last_child()).and_downcast::<gtk::Label>() {
+                dot.set_markup(&format!("<span color=\"{}\">●</span>", accent.as_str()));
+                dot.set_opacity(if on { 1.0 } else { 0.0 });
+            }
+            if on {
+                button.add_css_class("on");
+            } else {
+                button.remove_css_class("on");
+            }
+            button.set_tooltip_text(Some(name));
+            let pressed = if on { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+            button.update_state(&[accessible::State::Pressed(pressed)]);
+            button.update_property(&[accessible::Property::Label(name)]);
+        }
+    }
+
+    fn set_palette(&self, (room, accent): (Room, String)) {
+        let ui = &self.0;
+        ui.accent.replace(accent);
+        ui.fade_from.set(ui.color.get());
+        ui.fade_to.set(room);
+        ui.fade_since.set(Instant::now());
+        if !self.visible() || !self.animations() {
+            self.end_fade();
+        } else if ui.fade.borrow().is_none() {
+            let weak = Rc::downgrade(&self.0);
+            let id = ui.background.add_tick_callback(move |_, _| {
+                let Some(sala) = weak.upgrade().map(Sala) else {
+                    return glib::ControlFlow::Break;
+                };
+                let ui = &sala.0;
+                let t = (ui.fade_since.get().elapsed().as_secs_f64() / FADE).min(1.0);
+                let (from, to) = (ui.fade_from.get(), ui.fade_to.get());
+                let mix = |a: f64, b: f64| a + (b - a) * t;
+                ui.color.set(std::array::from_fn(|i| {
+                    (mix(from[i].0, to[i].0), mix(from[i].1, to[i].1), mix(from[i].2, to[i].2))
+                }));
+                ui.background.queue_draw();
+                if t < 1.0 {
+                    glib::ControlFlow::Continue
+                } else {
+                    ui.fade.take();
+                    glib::ControlFlow::Break
+                }
+            });
+            ui.fade.replace(Some(id));
+        }
+        ui.bars.queue_draw();
+        self.paint_modes();
+    }
+
+    fn end_fade(&self) {
+        let ui = &self.0;
+        if let Some(id) = ui.fade.take() {
+            id.remove();
+        }
+        ui.color.set(ui.fade_to.get());
+        ui.background.queue_draw();
+    }
+
+    fn load_cover(&self, path: Option<String>) {
+        let ui = &self.0;
+        if *ui.cover_path.borrow() == path {
+            return;
+        }
+        ui.cover_path.replace(path.clone());
+        let Some(path) = path else {
+            ui.covers.set_visible_child(&ui.blank);
+            self.set_palette(bare_palette());
+            return;
+        };
+        let sala = self.clone();
+        glib::spawn_future_local(async move {
+            let file = path.clone();
+            let loaded = gio::spawn_blocking(move || {
+                let texture = match demo_cover(&file) {
+                    Some(png) => gdk::Texture::from_bytes(&glib::Bytes::from_static(png)),
+                    None => gdk::Texture::from_filename(&file),
+                }
+                .ok()?;
+                let palette = palette(&dominant(&texture));
+                Some((texture, palette))
+            })
+            .await
+            .ok()
+            .flatten();
+            // Si mientras tanto cambió la canción, esta portada ya no sirve.
+            if sala.0.cover_path.borrow().as_deref() != Some(path.as_str()) {
+                return;
+            }
+            let (texture, palette) = loaded.unzip();
+            let next = usize::from(sala.0.covers.visible_child().as_ref() == Some(sala.0.images[0].upcast_ref()));
+            match texture {
+                Some(texture) => {
+                    sala.0.images[next].set_paintable(Some(&texture));
+                    sala.0.covers.set_visible_child(&sala.0.images[next]);
+                }
+                None => sala.0.covers.set_visible_child(&sala.0.blank),
+            }
+            sala.set_palette(palette.unwrap_or_else(bare_palette));
+        });
+    }
+
+    fn connect_drawing(&self) {
+        let weak = Rc::downgrade(&self.0);
+        let w = weak.clone();
+        self.0.background.set_draw_func(move |_, cr, _, height| {
+            if let Some(ui) = w.upgrade() {
+                let [top, bottom] = ui.color.get();
+                let _ = paint::glow(cr, height.into(), top, bottom);
+            }
+        });
+        let w = weak.clone();
+        self.0.background.connect_resize(move |_, width, height| {
+            let w = w.clone();
+            // No se pueden pedir tamaños nuevos a media asignación.
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = w.upgrade() {
+                    Sala(ui).layout(width, height);
+                }
+            });
+        });
+        let w = weak.clone();
+        self.0.wave.set_draw_func(move |_, cr, width, height| {
+            if let Some(ui) = w.upgrade() {
+                let sala = Sala(ui);
+                let fraction = sala.position_ms() as f64 / sala.0.duration.get().max(1) as f64;
+                let (phase, amplitude) = (sala.0.phase.get(), sala.0.amplitude.get());
+                let _ = paint::wave(cr, width.into(), height.into(), fraction, phase, amplitude);
+            }
+        });
+        let w = weak.clone();
+        self.0.play.set_draw_func(move |_, cr, width, height| {
+            if let Some(ui) = w.upgrade() {
+                let breathing = 1.0 + 0.01 * ui.amplitude.get() * (1.0 - (ui.seconds.get() * TAU / 3.0).cos());
+                let _ = paint::play(cr, width.into(), height.into(), ui.playing.get(), ui.angle.get(), breathing);
+            }
+        });
+        self.0.bars.set_draw_func(move |_, cr, _, height| {
+            if let Some(ui) = weak.upgrade() {
+                let moving = ui.playing.get() && ui.tick.borrow().is_some();
+                let accent = parse_rgb(&ui.accent.borrow());
+                let _ = paint::bars(cr, height.into(), moving.then(|| ui.seconds.get()), accent);
+            }
+        });
+    }
+
+    fn connect_input(&self, previous: &gtk::Button, next: &gtk::Button) {
+        for (button, command) in [
+            (&self.0.shuffle, Command::Shuffle),
+            (previous, Command::Previous),
+            (&self.0.play_button, Command::PlayPause),
+            (next, Command::Next),
+            (&self.0.repeat, Command::Repeat),
+        ] {
+            let weak = Rc::downgrade(&self.0);
+            button.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    Sala(ui).send(command);
+                }
+            });
+        }
+
+        let drag = gtk::GestureDrag::new();
+        let weak = Rc::downgrade(&self.0);
+        let seek_to = move |x: f64| {
+            if let Some(ui) = weak.upgrade() {
+                let fraction = (x / f64::from(ui.wave.width().max(1))).clamp(0.0, 1.0);
+                let ms = (fraction * ui.duration.get() as f64) as u64;
+                Sala(ui).send(Command::Seek(ms));
+            }
+        };
+        let seek = seek_to.clone();
+        drag.connect_drag_begin(move |_, x, _| seek(x));
+        drag.connect_drag_update(move |gesture, offset, _| {
+            if let Some((x, _)) = gesture.start_point() {
+                seek_to(x + offset);
+            }
+        });
+        self.0.wave.add_controller(drag);
+
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(&self.0);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(sala) = weak.upgrade().map(Sala) else {
+                return glib::Propagation::Proceed;
+            };
+            let position = sala.position_ms();
+            let target = match key {
+                gdk::Key::Left => position.saturating_sub(5000),
+                gdk::Key::Right => (position + 5000).min(sala.0.duration.get()),
+                gdk::Key::Home => 0,
+                gdk::Key::End => sala.0.duration.get(),
+                _ => return glib::Propagation::Proceed,
+            };
+            sala.send(Command::Seek(target));
+            glib::Propagation::Stop
+        });
+        self.0.wave.add_controller(keys);
+    }
+
+    fn send(&self, command: Command) {
+        let f = self.0.command.borrow().clone();
+        if let Some(f) = f {
+            f(command);
+        }
+    }
+
+    /// Pone al día tiempos y onda; avisa si la canción terminó.
+    fn refresh(&self) {
+        let ui = &self.0;
+        let position = self.position_ms();
+        let text = paint::fmt_time(position);
+        if ui.elapsed.label() != text {
+            ui.elapsed.set_label(&text);
+            let spoken = format!("{text} de {}", paint::fmt_time(ui.duration.get()));
+            ui.wave.update_property(&[
+                accessible::Property::ValueMin(0.0),
+                accessible::Property::ValueMax((ui.duration.get() / 1000) as f64),
+                accessible::Property::ValueNow((position / 1000) as f64),
+                accessible::Property::ValueText(&spoken),
+            ]);
+        }
+        ui.wave.queue_draw();
+        if just_ended(ui.playing.get(), position, ui.duration.get(), ui.ended.get()) {
+            ui.ended.set(true);
+            let sala = self.clone();
+            glib::idle_add_local_once(move || {
+                if sala.0.playing.get() && sala.position_ms() >= sala.0.duration.get() {
+                    sala.send(Command::Ended);
+                }
+            });
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.0.window.upgrade().is_some_and(|w| w.is_mapped() && !w.is_suspended())
+    }
+
+    fn animations(&self) -> bool {
+        self.0.root.settings().is_gtk_enable_animations()
+    }
+
+    /// Sonando se anima; en pausa sigue hasta que la onda queda plana.
+    fn wants_frames(&self) -> bool {
+        self.visible() && self.animations() && (self.0.playing.get() || self.0.amplitude.get() > 0.0)
+    }
+
+    fn sync(&self) {
+        let ui = &self.0;
+        if !self.visible() || !self.animations() {
+            ui.amplitude.set(0.0);
+            self.end_fade();
+        }
+        if self.wants_frames() {
+            if ui.tick.borrow().is_none() {
+                ui.last_frame.set(Instant::now());
+                let weak = Rc::downgrade(&self.0);
+                let id = ui.root.add_tick_callback(move |_, _| {
+                    weak.upgrade().map_or(glib::ControlFlow::Break, |ui| Sala(ui).frame())
+                });
+                ui.tick.replace(Some(id));
+            }
+        } else if let Some(id) = ui.tick.take() {
+            id.remove();
+        }
+
+        // Sin animaciones, los tiempos avanzan una vez por segundo.
+        let needs_timer = self.visible() && ui.playing.get() && !self.animations();
+        if needs_timer && ui.timer.borrow().is_none() {
+            let weak = Rc::downgrade(&self.0);
+            let id = glib::timeout_add_local(Duration::from_secs(1), move || {
+                weak.upgrade().map_or(glib::ControlFlow::Break, |ui| {
+                    Sala(ui).refresh();
+                    glib::ControlFlow::Continue
+                })
+            });
+            ui.timer.replace(Some(id));
+        } else if !needs_timer {
+            if let Some(id) = ui.timer.take() {
+                id.remove();
+            }
+        }
+        self.refresh();
+        ui.play.queue_draw();
+        ui.bars.queue_draw();
+    }
+
+    fn frame(&self) -> glib::ControlFlow {
+        let ui = &self.0;
+        let dt = ui.last_frame.get().elapsed().as_secs_f64();
+        // Máximo 30 cuadros por segundo.
+        if dt < 1.0 / 30.5 {
+            return glib::ControlFlow::Continue;
+        }
+        ui.last_frame.set(Instant::now());
+        let dt = dt.min(0.1);
+        let playing = ui.playing.get();
+        let target = if playing { 1.0 } else { 0.0 };
+        let mut amplitude = ui.amplitude.get();
+        amplitude += (target - amplitude) * (1.0 - (-dt / 0.13).exp());
+        if (target - amplitude).abs() < 0.002 {
+            amplitude = target;
+        }
+        ui.amplitude.set(amplitude);
+        if playing {
+            ui.phase.set((ui.phase.get() + dt * 0.3) % 1.0);
+            ui.angle.set((ui.angle.get() + dt * TAU / 24.0) % TAU);
+            ui.seconds.set(ui.seconds.get() + dt);
+        }
+        self.refresh();
+        ui.play.queue_draw();
+        ui.bars.queue_draw();
+        if self.wants_frames() {
+            glib::ControlFlow::Continue
+        } else {
+            // GTK quita el callback al devolver Break.
+            ui.tick.take();
+            glib::ControlFlow::Break
+        }
+    }
+
+    /// La portada crece o se encoge con la ventana; todo lo demás va debajo.
+    fn layout(&self, width: i32, height: i32) {
+        let ui = &self.0;
+        // 330 px es lo que ocupan la barra, los textos, la onda y los controles.
+        let cover = (height - 330).min(width - 96).clamp(180, 640);
+        for image in &ui.images {
+            image.set_pixel_size(cover);
+        }
+        ui.blank.set_content_width(cover);
+        ui.blank.set_content_height(cover);
+        let line = (cover * 13 / 10).clamp(520, 760).min(width - 64);
+        ui.progress.set_size_request(line, -1);
+        ui.title.set_max_width_chars((width - 64) / 24);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::just_ended;
+
+    #[test]
+    fn ended_once_and_only_with_a_known_duration() {
+        assert!(just_ended(true, 100, 100, false));
+        assert!(!just_ended(true, 100, 100, true));
+        assert!(!just_ended(true, 0, 0, false));
+        assert!(!just_ended(false, 100, 100, false));
+        assert!(!just_ended(true, 99, 100, false));
+    }
+}

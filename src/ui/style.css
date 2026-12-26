@@ -1,0 +1,30 @@
+window.spoty { background: #050506; color: #ffffff; font-family: "Adwaita Sans", sans-serif; }
+window.spoty.csd { border-radius: 22px; }
+window.spoty.maximized, window.spoty.fullscreen { border-radius: 0; }
+
+.topbar { padding: 12px 14px 0 26px; min-height: 36px; }
+.room { font-size: 13px; font-weight: 600; }
+.topbar windowcontrols button, .topbar windowcontrols image { color: #ffffff; }
+
+.cover, .covers { border-radius: 16px; }
+.covers { box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
+
+.title { font-size: 40px; font-weight: 800; letter-spacing: -.8px; }
+.artist { font-size: 20px; font-weight: 500; color: rgba(255, 255, 255, .64); }
+.time { font-size: 13px; font-feature-settings: "tnum"; color: rgba(255, 255, 255, .64); }
+.empty { font-size: 20px; font-weight: 500; color: rgba(255, 255, 255, .64); }
+
+.wave { border-radius: 99px; }
+.dot { font-size: 7px; }
+
+button.control, button.play {
+  min-width: 0; min-height: 0; padding: 0; border: 0; border-radius: 99px;
+  background: none; box-shadow: none; outline: none;
+}
+button.control image { opacity: .55; }
+button.control.strong image, button.control.on image, button.control:hover image { opacity: 1; }
+button.control:hover, button.play:hover { background: rgba(255, 255, 255, .1); }
+button.control:active, button.play:active { background: rgba(255, 255, 255, .16); }
+button.control:focus-visible, button.play:focus-visible, .wave:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px;
+}

@@ -22,34 +22,52 @@ Podcasts, social, descargas, ecualizador, visualizador, edición de playlists, o
 
 ## Los cuatro cuartos
 
-**Sala** (al abrir). La tarjeta de Flower Music hecha cuarto: portada grande a la izquierda; a la derecha, título, artista, onda de avance, tiempos y controles. El fondo es casi negro con dos resplandores tenues del color de la portada. Si no suena nada, muestra lo último que sonó y el botón de reproducir.
+**Sala** (al abrir). Una pantalla de app con composición propia: la portada grande al centro es la protagonista; debajo, título, artista, onda de avance y controles. Toda la ventana toma el color de la portada, oscurecido para que el texto se lea, y cambia suave con cada canción. Si no suena nada, muestra lo último que sonó y el botón de reproducir.
 
 ```
  Sala   Colección                                   Buscar  /
 
-      ┌──────────────────┐
-      │                  │   ıı Spotify
-      │                  │   Gimme More
-      │     portada      │   Britney Spears
-      │                  │   ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿──────
-      │                  │   3:18            4:11
-      └──────────────────┘   ⤨   ⏮   ✿⏸   ⏭   ↻
+                    ┌──────────────────┐
+                    │                  │
+                    │     portada      │
+                    │                  │
+                    └──────────────────┘
+                        Gimme More
+                      Britney Spears
+              3:18 ∿∿∿∿∿∿∿∿∿∿∿∿∿∿────── 4:11
+                   ⤨    ⏮   ✿⏸   ⏭    ↻
 ```
 
-En ventanas angostas, la portada queda arriba y lo demás abajo.
+**Letra** (en la Sala y en Foco). Un botón, o la tecla `L`, la muestra u oculta, y Spoty recuerda la elección. Al mostrarla, la portada y los controles se van a la izquierda y la letra ocupa la derecha. Sigue la música: la línea actual resalta y se mantiene al centro. En ventanas angostas, la letra toma el lugar de la portada.
+
+```
+ Sala   Colección                                   Buscar  /
+
+      ┌──────────────┐        línea anterior
+      │              │
+      │   portada    │        LA LÍNEA QUE SUENA
+      │              │
+      └──────────────┘        línea siguiente
+         Gimme More
+       Britney Spears         otra más
+   3:18 ∿∿∿∿∿∿∿∿──── 4:11
+     ⤨  ⏮  ✿⏸  ⏭  ↻  ❝
+```
+
+Si solo hay letra sin tiempos, se muestra para leerla y desplazarla a mano. Si no hay, dice "No encontré la letra de esta canción".
 
 **Colección.** Una repisa de portadas grandes: playlists, álbumes guardados y "Canciones que te gustan". Texto mínimo. Al abrir un disco se ve su portada y su lista de canciones.
 
 **Buscar.** Se abre con `/` o `Ctrl+K` desde cualquier cuarto. Se escribe, Enter reproduce el primer resultado, las flechas eligen otro.
 
-**Foco.** `F11`. Pantalla completa con portada y letra, si hay una fuente permitida. Sin letra, solo portada y título. `Esc` sale.
+**Foco.** `F11`. Pantalla completa con portada, y con letra si está activada. `Esc` sale.
 
-Cuando suena algo y no estás en la Sala ni en Foco, arriba queda la pastilla de Flower Music: portada pequeña, título, pausa, siguiente y una línea fina de avance.
+Cuando suena algo y no estás en la Sala ni en Foco, arriba queda una pastilla compacta: portada pequeña, título, pausa, siguiente y una línea fina de avance.
 
 ## Aspecto
 
-- **Referencia aprobada por Diego (2026-12-25):** su widget Flower Music, `docs/referencia/flower-music.png`. Las formas salen de `ARIOTIFI/widget/flower-music@ariot117/ui/paint.js` y `stylesheet.css`.
-- Fondo `#050506`; texto y controles blancos; secundario blanco al 64 %. El color solo viene de la portada: resplandor, barritas y botones activos.
+- **Referencia de estilo, no de composición (Diego, 2026-12-25):** su widget de GNOME Flower Music, `docs/referencia/flower-music.png`. Se toman el negro, el blanco, la flor, la onda, las esquinas y las proporciones de texto. Spoty es una app con ventana, no la tarjeta desplegable en grande. Las formas salen de `ARIOTIFI/widget/flower-music@ariot117/ui/paint.js` y `stylesheet.css`.
+- Fondo con el color de la portada (pedido de Diego), oscurecido hasta que el blanco contraste 7 o más y el secundario 4.5 o más; sin portada, `#050506`. Texto y controles blancos; secundario blanco al 64 %. El color solo viene de la portada: fondo, barritas y botones activos.
 - Firma visual: botón de reproducir en forma de flor blanca (10 pétalos) y onda de avance. Esquinas de 22 px en superficies y 16 px en portadas.
 - Fuente del sistema (Adwaita Sans). Tres tamaños por pantalla como máximo.
 - Sin bordes, etiquetas ni tarjetas que no hagan falta.
@@ -87,7 +105,7 @@ Sin internet, sesión vencida, Soloist sin clave o sin vincular, Soloist caducad
 1. Que Soloist suene en este equipo y cuánta memoria usa.
 2. Que "Canciones que te gustan" se pueda reproducir como lista.
 3. Qué playlists se ven. Según la documentación de Spotifast, una app personal no puede leer las creadas por Spotify, como Discover Weekly.
-4. Letras. La Web API no las ofrece. LRCLIB funciona, pero la decisión D-P04 la dejó como opción que Diego debe aprobar. Hasta entonces, Foco va sin letra.
+4. Letras: Diego las pidió (2026-12-25). La Web API no las ofrece, así que vienen de LRCLIB. Spoty le manda título, artista, álbum y duración, solo con la letra activada; empieza desactivada. Lo encontrado se guarda en el equipo. Cumple D-P04, que la dejaba como opción explícita.
 5. Los términos para desarrolladores vigentes desde el 7 de enero de 2027. No se han leído completos.
 
 ## Lo que decide quien construye
