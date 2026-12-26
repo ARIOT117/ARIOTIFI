@@ -52,7 +52,7 @@ Cada versión de Soloist caduca a los 90 días. En la última semana Spoty lo av
 ## Qué datos salen de tu equipo
 
 - **Spotify:** la reproducción (Soloist), tu biblioteca, tus búsquedas, las portadas y la descarga de Soloist.
-- **LRCLIB:** solo con la letra visible, el título, artista, álbum y duración de la canción. La letra empieza apagada.
+- **LRCLIB:** solo con la letra visible, el título, artista, álbum y duración de la canción. Si no la encuentra, pregunta sin el álbum y luego busca por título y primer artista. La letra empieza apagada.
 
 ## Mediciones
 

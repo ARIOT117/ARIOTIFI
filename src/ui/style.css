@@ -12,7 +12,18 @@ button.room:checked { color: #ffffff; }
 button.find { font-weight: 600; }
 button.room:hover, button.find:hover { background: rgba(255, 255, 255, .1); }
 button.room:focus-visible, button.find:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: 2px; }
-.topbar windowcontrols button, .topbar windowcontrols image { color: #ffffff; }
+/* El círculo va en la imagen: el botón conserva un área tocable mayor y los separa 12 px. */
+.topbar windowcontrols { border-spacing: 0; }
+.topbar windowcontrols button {
+  min-width: 24px; min-height: 32px; margin: 0; padding: 0 6px; border: 0;
+  background: none; box-shadow: none; outline: none;
+}
+.topbar windowcontrols button > image {
+  min-width: 16px; min-height: 16px; padding: 4px; border-radius: 99px; -gtk-icon-size: 16px;
+  color: #ffffff; background: rgba(255, 255, 255, .12); box-shadow: none;
+}
+.topbar windowcontrols button:hover > image { background: rgba(255, 255, 255, .2); }
+.topbar windowcontrols button:active > image { background: rgba(255, 255, 255, .3); }
 
 .cover, .covers { border-radius: 16px; }
 .covers { box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
