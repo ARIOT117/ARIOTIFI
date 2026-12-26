@@ -3,12 +3,26 @@
 use crate::lyrics::write_atomic;
 use gtk::glib;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use ureq::http::Uri;
 
 const MAX_IMAGE: u64 = 5 << 20;
 const MAX_CACHE: u64 = 200 << 20;
 const MAX_REDIRECTS: usize = 3;
+// Uno para todas: con uno por portada, cada una abría su conexión TLS.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent("Spoty")
+        // Se siguen a mano, para revisar cada dirección.
+        .max_redirects(0)
+        // De fábrica guarda 3 por servidor; bajan hasta 6 filas, 6 de la repisa y la Sala a la vez.
+        .max_idle_connections_per_host(13)
+        .max_idle_connections(16)
+        .build()
+        .into()
+});
 
 fn allowed(uri: &Uri) -> bool {
     uri.scheme_str() == Some("https")
@@ -30,15 +44,8 @@ fn fetch_in(dir: &Path, url: &str, allowed: fn(&Uri) -> bool, cap: u64) -> Optio
     if file.is_file() {
         return Some(file);
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .user_agent("Spoty")
-        // Se siguen a mano, para revisar cada dirección.
-        .max_redirects(0)
-        .build()
-        .into();
     for _ in 0..=MAX_REDIRECTS {
-        let mut response = agent.get(uri.clone()).call().ok()?;
+        let mut response = AGENT.get(uri.clone()).call().ok()?;
         if response.status().is_redirection() {
             let next = response.headers().get("location")?.to_str().ok()?;
             uri = if next.starts_with('/') && !next.starts_with("//") {
@@ -119,34 +126,47 @@ mod tests {
     use crate::lyrics::tests::temp_dir;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn local(uri: &Uri) -> bool {
         uri.scheme_str() == Some("http") && uri.host() == Some("127.0.0.1")
     }
 
-    fn server() -> String {
+    /// La dirección y cuántas conexiones le han abierto.
+    fn server() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                let request = lines.next().unwrap().unwrap();
-                while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
-                let path = request.split(' ').nth(1).unwrap();
-                let (head, body) = match path {
-                    "/big" => ("200 OK".to_string(), vec![0; MAX_IMAGE as usize + 1]),
-                    "/moved" => ("302 Found\r\nLocation: /a".to_string(), Vec::new()),
-                    "/away" => ("302 Found\r\nLocation: http://example.invalid/a".to_string(), Vec::new()),
-                    "/loop" => ("302 Found\r\nLocation: /loop".to_string(), Vec::new()),
-                    "/gone" => ("404 Not Found".to_string(), Vec::new()),
-                    _ => ("200 OK".to_string(), vec![7; 100]),
-                };
-                let head = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || answer(stream.unwrap()));
             }
         });
-        base
+        (base, connections)
+    }
+
+    /// Contesta todo lo que llegue por la misma conexión.
+    fn answer(mut stream: std::net::TcpStream) {
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        while let Some(Ok(request)) = lines.next() {
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let path = request.split(' ').nth(1).unwrap();
+            let (head, body) = match path {
+                "/big" => ("200 OK".to_string(), vec![0; MAX_IMAGE as usize + 1]),
+                "/moved" => ("302 Found\r\nLocation: /a".to_string(), Vec::new()),
+                "/away" => ("302 Found\r\nLocation: http://example.invalid/a".to_string(), Vec::new()),
+                "/loop" => ("302 Found\r\nLocation: /loop".to_string(), Vec::new()),
+                "/gone" => ("404 Not Found".to_string(), Vec::new()),
+                _ => ("200 OK".to_string(), vec![7; 100]),
+            };
+            let head = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\n\r\n", body.len());
+            if stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body)).is_err() {
+                break;
+            }
+        }
     }
 
     #[test]
@@ -168,7 +188,7 @@ mod tests {
 
     #[test]
     fn downloads_once_within_limits_and_trims_the_oldest() {
-        let base = server();
+        let (base, _) = server();
         let dir = temp_dir("covers").join("covers");
         let get = |path: &str, cap| fetch_in(&dir, &format!("{base}{path}"), local, cap);
 
@@ -184,6 +204,16 @@ mod tests {
         let newest = get("/b", 250).unwrap();
         assert!(!first.exists() && newest.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn covers_share_one_connection() {
+        let (base, connections) = server();
+        let dir = temp_dir("covers-shared").join("covers");
+        for path in ["/1", "/2", "/3", "/4"] {
+            assert!(fetch_in(&dir, &format!("{base}{path}"), local, 1000).is_some());
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[test]

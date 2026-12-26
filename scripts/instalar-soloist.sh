@@ -3,6 +3,9 @@
 # Si algo falla, se queda la versión que ya había.
 set -euo pipefail
 
+# Spoty lo pasa a bash por la entrada estándar: entre llaves se lee entero antes de correr.
+{
+
 url=https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz
 base="${XDG_DATA_HOME:-$HOME/.local/share}/spoty"
 mkdir -p "$base/bin" "$base/soloist"
@@ -21,6 +24,8 @@ if [[ ! -f "$nuevo" || -L "$nuevo" ]]; then
   exit 1
 fi
 chmod 755 "$nuevo"
-"$nuevo" --version
+"$nuevo" --version </dev/null
 mv -f -- "$nuevo" "$base/bin/soloist"
 echo "Soloist quedó instalado en $base/bin/soloist"
+exit 0
+}

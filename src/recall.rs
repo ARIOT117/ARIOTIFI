@@ -37,6 +37,7 @@ mod tests {
             artist: "b".into(),
             album: "c".into(),
             cover_url: None,
+            thumb_url: None,
             duration_ms: 1,
         };
         let mut before = Recall::default();

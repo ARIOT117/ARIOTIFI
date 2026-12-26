@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Spoty
+Comment=Reproductor de Spotify ligero y sin ruido
+Exec=spoty
+Icon=io.github.ariot117.Spoty
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=io.github.ariot117.Spoty

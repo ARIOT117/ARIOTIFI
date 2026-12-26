@@ -3,7 +3,8 @@
 // `SPOTY_SHOT=ruta.png` guarda la ventana y sale. `SPOTY_SIZE=AxB` fija el tamaño,
 // `SPOTY_CLICK=Colección,#3,Pausar` pulsa esos botones (por etiqueta o ayuda; `#n` abre el
 // disco n de la repisa) y `SPOTY_FOCUS=n` avanza el foco n veces. `SPOTY_ROUNDS=n` mide en vez de capturar:
-// recorre la repisa ida y vuelta n veces.
+// recorre la repisa (o el disco abierto) ida y vuelta n veces,
+// a `SPOTY_STEP` px por cuadro (60 si no se dice).
 //
 // Para Buscar y Foco: `SPOTY_FOCO=1` entra a Foco antes de los clics, `SPOTY_QUERY=texto` escribe en
 // Buscar, `SPOTY_WAIT=ms` espera antes de capturar y `SPOTY_FRAMES=s` cuenta cuadros y CPU durante s segundos.
@@ -100,7 +101,7 @@ fn memory() -> u64 {
     pss.unwrap_or(0) / 1024
 }
 
-/// Cuánto tarda cada cuadro (de antes de pintar a después) mientras se recorre la repisa.
+/// Cuánto tarda cada cuadro (de antes de pintar a después) mientras se recorre la repisa o el disco.
 async fn measure(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Coleccion, rounds: u32) {
     let Some(clock) = window.frame_clock() else { return };
     // Por cuadro: actualizar y acomodar (enlazar celdas) y, aparte, el total con el dibujo.
@@ -131,6 +132,7 @@ async fn measure(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Colec
         times.2.clear();
     }
     let adjustment = coleccion.adjustment();
+    let step: f64 = std::env::var("SPOTY_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0);
     let display = gdk::Display::default().map(|d| d.name().to_string()).unwrap_or_default();
     for round in 1..=rounds {
         for down in [true, false] {
@@ -141,7 +143,7 @@ async fn measure(window: &gtk::ApplicationWindow, sala: &Sala, coleccion: &Colec
                 if (down && value >= top - 1.0) || (!down && value <= 0.0) || frames > 5000 {
                     break;
                 }
-                adjustment.set_value(value + if down { 60.0 } else { -60.0 });
+                adjustment.set_value(value + if down { step } else { -step });
                 frames += 1;
                 wait(16).await;
             }

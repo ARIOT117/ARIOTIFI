@@ -197,6 +197,7 @@ pub mod tests {
             artist: "Ana y Luz".into(),
             album: "Álbum".into(),
             cover_url: None,
+            thumb_url: None,
             duration_ms: 232_600,
         }
     }

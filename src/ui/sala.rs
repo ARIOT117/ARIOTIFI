@@ -66,11 +66,18 @@ struct Inner {
     empty: gtk::Box,
     empty_text: gtk::Label,
     empty_play: gtk::Button,
+    /// El botón que resuelve el problema de la Sala vacía.
+    fix: gtk::Button,
+    notice: gtk::Box,
+    notice_text: gtk::Label,
+    notice_button: gtk::Button,
     title_button: gtk::Button,
     /// Con Spotify de verdad: enlaces y volumen recordado.
     spotify: Cell<bool>,
     toast: gtk::Label,
     toast_timer: RefCell<Option<glib::SourceId>>,
+    /// Aviso de fallo y hasta cuándo: el del volumen no se lo come.
+    warning: RefCell<Option<(String, Instant)>>,
     volume: Cell<Volume>,
     /// Lugar de la portada; en ventanas angostas también aloja la letra.
     stage: gtk::Stack,
@@ -339,11 +346,32 @@ impl Sala {
             .build();
         empty_play.add_css_class("play");
         empty_play.update_property(&[accessible::Property::Label("Reproducir")]);
+        let fix = gtk::Button::builder().halign(gtk::Align::Center).visible(false).build();
+        fix.add_css_class("retry");
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 20);
         empty.set_margin_start(32);
         empty.set_margin_end(32);
         empty.append(&empty_text);
         empty.append(&empty_play);
+        empty.append(&fix);
+
+        // En la ventana angosta baja a dos renglones; recortado perdería los días.
+        let notice_text = gtk::Label::builder()
+            .wrap(true)
+            .natural_wrap_mode(gtk::NaturalWrapMode::None)
+            .width_chars(19)
+            .justify(gtk::Justification::Center)
+            .build();
+        notice_text.add_css_class("secondary");
+        let notice_button = gtk::Button::new();
+        notice_button.add_css_class("retry");
+        let notice = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        notice.add_css_class("pill");
+        notice.add_css_class("notice");
+        notice.set_valign(gtk::Align::Center);
+        notice.set_visible(false);
+        notice.append(&notice_text);
+        notice.append(&notice_button);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_valign(gtk::Align::Center);
@@ -414,10 +442,15 @@ impl Sala {
             empty,
             empty_text,
             empty_play,
+            fix,
+            notice,
+            notice_text,
+            notice_button,
             title_button,
             spotify: Cell::new(false),
             toast,
             toast_timer: RefCell::new(None),
+            warning: RefCell::default(),
             volume: Cell::new(Volume::new(saved_volume())),
             cover: RefCell::default(),
             stage,
@@ -521,6 +554,40 @@ impl Sala {
         self.0.empty_play.set_visible(can_play);
     }
 
+    /// El botón bajo el texto de la Sala vacía, y si se puede pulsar.
+    pub fn set_fix(&self, button: Option<(&str, bool)>) {
+        let fix = &self.0.fix;
+        fix.set_visible(button.is_some());
+        if let Some((label, enabled)) = button {
+            fix.set_label(label);
+            fix.set_sensitive(enabled);
+        }
+    }
+
+    pub fn notice(&self) -> &gtk::Box {
+        &self.0.notice
+    }
+
+    /// El aviso discreto de arriba: texto, botón y si se puede pulsar.
+    pub fn set_notice(&self, notice: Option<(&str, &str, bool)>) {
+        let ui = &self.0;
+        ui.notice.set_visible(notice.is_some());
+        if let Some((text, label, enabled)) = notice {
+            ui.notice_text.set_label(text);
+            ui.notice_button.set_label(label);
+            ui.notice_button.set_sensitive(enabled);
+        }
+    }
+
+    /// Los dos botones de aviso hacen lo mismo: resolver.
+    pub fn connect_fix(&self, f: impl Fn() + 'static) {
+        let f = Rc::new(f);
+        for button in [&self.0.fix, &self.0.notice_button] {
+            let f = f.clone();
+            button.connect_clicked(move |_| f());
+        }
+    }
+
     /// Enciende lo que solo tiene sentido con Spotify de verdad.
     pub fn enable_spotify(&self) {
         self.0.spotify.set(true);
@@ -554,8 +621,8 @@ impl Sala {
         }
     }
 
-    pub fn volume_failed(&self) {
-        if self.change_volume(Volume::fail) {
+    pub fn volume_failed(&self, volume: u8) {
+        if self.change_volume(|v| v.fail(volume)) {
             self.show_volume();
         }
     }
@@ -593,7 +660,9 @@ impl Sala {
 
     /// Un aviso breve arriba.
     pub fn notify(&self, text: &str) {
-        self.notify_for(text, Duration::from_secs(4));
+        let time = Duration::from_secs(4);
+        self.0.warning.replace(Some((text.into(), Instant::now() + time)));
+        self.notify_for(text, time);
     }
 
     fn notify_for(&self, text: &str, time: Duration) {
@@ -608,7 +677,16 @@ impl Sala {
             if let Some(ui) = weak.upgrade() {
                 ui.toast_timer.take();
                 ui.toast.set_visible(false);
-                Sala(ui).save_volume();
+                let sala = Sala(ui);
+                sala.save_volume();
+                let pending = sala.0.warning.take();
+                if let Some((text, until)) = pending {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left > Duration::from_millis(100) {
+                        sala.0.warning.replace(Some((text.clone(), until)));
+                        sala.notify_for(&text, left);
+                    }
+                }
             }
         });
         ui.toast_timer.replace(Some(id));

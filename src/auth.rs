@@ -415,6 +415,22 @@ pub mod tests {
     }
 
     #[test]
+    fn invalid_grant_also_drops_the_token_kept_in_memory() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = AtomicUsize::new(0);
+        let (url, seen) = fake(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => ("200 OK".into(), r#"{"access_token":"a","expires_in":3600}"#.into()),
+            _ => ("400 Bad Request".into(), r#"{"error":"invalid_grant"}"#.into()),
+        });
+        let (auth, _) = signed_in(url);
+        assert_eq!(auth.token("id", None).as_deref(), Ok("a"));
+        assert_eq!(auth.token("id", Some("a")), Err(AuthError::NeedsLogin));
+        // Si quedara en memoria, esto devolvería "a" sin preguntar.
+        assert_eq!(auth.token("id", None), Err(AuthError::NeedsLogin));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn network_and_server_failures_keep_the_session() {
         let (down, _) = fake(|_, _| ("503 No".into(), String::new()));
         let (limited, _) = fake(|_, _| ("429 No".into(), String::new()));

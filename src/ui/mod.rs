@@ -10,6 +10,7 @@ pub mod sala;
 pub mod textos;
 
 use crate::lyrics::{Lyrics, parse_lrc};
+use crate::soloist::Problem;
 use buscar::Buscar;
 use coleccion::Coleccion;
 use foco::Foco;
@@ -26,6 +27,8 @@ pub struct Track {
     pub album: String,
     /// Dirección de la portada en Spotify, o `demo:nombre` para las incrustadas.
     pub cover_url: Option<String>,
+    /// La versión chica, para las filas.
+    pub thumb_url: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -84,6 +87,24 @@ pub enum Command {
     Volume(u8),
     /// El avance llegó al final de la canción.
     Ended,
+}
+
+/// Qué pasó con el reproductor y el botón que lo resuelve.
+pub fn message(problem: &Problem) -> (&'static str, &'static str) {
+    match problem {
+        Problem::NotInstalled => ("Falta instalar el reproductor de Spotify.", "Instalar"),
+        Problem::NoKey => (
+            "Falta la clave de Spotify. En una terminal corre ~/.local/share/spoty/bin/soloist setup-api-key \
+             --data-dir ~/.local/share/spoty/soloist, pega tu clave y vuelve aquí.",
+            "Reintentar",
+        ),
+        Problem::NotPaired => (
+            "Falta vincular Spoty. Abre Spotify en tu teléfono, entra a la lista de dispositivos y elige «Spoty».",
+            "Reintentar",
+        ),
+        Problem::Expired => ("Tu copia de Soloist caducó.", "Actualizar"),
+        Problem::Stopped(_) => ("El reproductor de Spotify se detuvo.", "Reintentar"),
+    }
 }
 
 pub fn load_css() {
@@ -158,10 +179,17 @@ pub fn window(
     end.append(&find);
     end.append(&spotify_button);
     end.append(&gtk::WindowControls::new(gtk::PackType::End));
+    // El aviso de caducidad solo se ve en la Sala; la pastilla, fuera de ella.
+    let notice = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    notice.append(sala.notice());
+    let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    middle.append(pill.root());
+    middle.append(&notice);
+    shelf.connect_toggled(move |shelf| notice.set_visible(!shelf.is_active()));
     let bar = gtk::CenterBox::new();
     bar.add_css_class("topbar");
     bar.set_start_widget(Some(&rooms));
-    bar.set_center_widget(Some(pill.root()));
+    bar.set_center_widget(Some(&middle));
     bar.set_end_widget(Some(&end));
 
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);

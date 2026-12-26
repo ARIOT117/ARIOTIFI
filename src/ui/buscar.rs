@@ -46,7 +46,7 @@ impl Flow {
     }
 }
 
-use super::disco::song_row;
+use super::disco::{song_row, thumb};
 use super::portadas::Covers;
 use super::{Track, muestra, textos};
 use crate::api::{self, ApiError};
@@ -110,18 +110,10 @@ impl Buscar {
         let list = gtk::ListBox::new();
         list.add_css_class("results");
         list.update_property(&[accessible::Property::Label("Resultados")]);
-        let covers = Covers::default();
+        let covers = Covers::thumbs();
         let rows: Vec<Row> = (0..ROWS)
             .map(|_| {
-                let blank = gtk::DrawingArea::builder().content_width(40).content_height(40).build();
-                blank.set_draw_func(|_, cr, width, height| {
-                    let _ = paint::note(cr, width.into(), height.into());
-                });
-                let image = gtk::Image::builder().pixel_size(40).build();
-                image.add_css_class("thumb");
-                image.set_overflow(gtk::Overflow::Hidden);
-                let art = gtk::Overlay::builder().child(&blank).valign(gtk::Align::Center).build();
-                art.add_overlay(&image);
+                let (art, image) = thumb();
                 let (child, title, artist, time) = song_row(&art);
                 // Sin foco propio: las flechas eligen sin salir del campo.
                 let row = gtk::ListBoxRow::builder().child(&child).focusable(false).visible(false).build();
@@ -385,7 +377,7 @@ impl Buscar {
         for (i, row) in ui.rows.iter().enumerate() {
             let track = tracks.get(i);
             row.row.set_visible(track.is_some());
-            ui.covers.show(row.place, &row.image, track.and_then(|t| t.cover_url.as_deref()));
+            ui.covers.show(row.place, &row.image, track.and_then(|t| t.thumb_url.as_deref()));
             let Some(t) = track else { continue };
             let time = paint::fmt_time(t.duration_ms);
             row.title.set_label(&t.title);

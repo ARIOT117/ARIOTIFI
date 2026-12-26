@@ -62,6 +62,7 @@ pub fn search(q: &str) -> Result<Vec<Track>, ApiError> {
     found.retain(|t| t.title.to_lowercase().contains(&q) || t.artist.to_lowercase().contains(&q));
     for (i, track) in found.iter_mut().enumerate() {
         track.cover_url = Some(format!("demo:{}#s{i}", COVERS[i % COVERS.len()]));
+        track.thumb_url = track.cover_url.clone();
     }
     found.truncate(10);
     Ok(found)
@@ -77,12 +78,19 @@ pub fn tracks(record: &Record, offset: u32) -> Result<(Vec<Track>, bool), ApiErr
     let song = |i: u32| {
         let seed = n * 31 + i as usize * 7;
         let own = record.kind == Kind::Album;
+        // Fuera de un álbum cada canción trae la suya, y alguna ninguna.
+        let cover_url = if own {
+            record.cover_url.clone()
+        } else {
+            (seed % 13 != 0).then(|| format!("demo:{}#c{seed}", COVERS[seed % COVERS.len()]))
+        };
         Track {
             uri: format!("demo:song:{n}:{i}"),
             title: title(seed),
             artist: if own { record.subtitle.clone() } else { ARTISTS[(seed + i as usize) % ARTISTS.len()].into() },
             album: record.title.clone(),
-            cover_url: record.cover_url.clone(),
+            thumb_url: cover_url.clone(),
+            cover_url,
             duration_ms: 150_000 + (seed as u64 * 1733) % 150_000,
         }
     };

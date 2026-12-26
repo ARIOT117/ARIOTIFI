@@ -246,20 +246,107 @@ fn register(bus: &gio::DBusConnection, sala: &Sala, window: &gtk::ApplicationWin
     Ok(())
 }
 
-/// Avisa por el bus de lo que cambió desde la vez anterior.
-fn publish(bus: &gio::DBusConnection, sala: &Sala, last: &mut (State, u64, Instant)) {
+fn announce(bus: &gio::DBusConnection, state: &State, names: &[&str]) {
+    let values = glib::VariantDict::new(None);
+    for &name in names {
+        if let Some(value) = property(name, state) {
+            values.insert_value(name, &value);
+        }
+    }
+    let body = glib::Variant::tuple_from_iter([PLAYER.to_variant(), values.end(), Vec::<String>::new().to_variant()]);
+    let _ = bus.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", Some(&body));
+}
+
+/// Los reproductores que hay que mirar para pausar cuando Spoty empieza a sonar.
+fn others<'a>(names: &'a [String], own: &'a str) -> impl Iterator<Item = &'a str> {
+    names.iter().map(String::as_str).filter(move |name| {
+        let player = name.strip_prefix(ROOT).and_then(|rest| rest.strip_prefix('.'));
+        // Spotify puede reflejar por Connect lo que suena aquí y playerctld reenvía al activo: pausarlos pausaría a Spoty.
+        *name != own && player.is_some_and(|p| !matches!(p.split('.').next(), Some("spotify" | "playerctld")))
+    })
+}
+
+/// GNOME no suelta las teclas de música mientras el reproductor que tiene diga "Playing".
+async fn pause_others(bus: gio::DBusConnection, own: &str) {
+    let call = |to: &str, path: &str, interface: &str, method: &str, args: Option<glib::Variant>| {
+        let flags = gio::DBusCallFlags::NO_AUTO_START;
+        bus.call_future(Some(to), path, interface, method, args.as_ref(), None, flags, 500)
+    };
+    let dbus = "org.freedesktop.DBus";
+    let reply = call(dbus, "/org/freedesktop/DBus", dbus, "ListNames", None).await;
+    let Some((names,)) = reply.ok().and_then(|r| r.get::<(Vec<String>,)>()) else { return };
+    for name in others(&names, own) {
+        let args = (PLAYER, "PlaybackStatus").to_variant();
+        let status = call(name, PATH, "org.freedesktop.DBus.Properties", "Get", Some(args)).await;
+        let status = status.ok().and_then(|r| r.try_child_value(0)?.as_variant());
+        if status.as_ref().and_then(|s| s.str()) == Some("Playing") {
+            let _ = call(name, PATH, PLAYER, "Pause", None).await;
+        }
+    }
+}
+
+/// Si el aviso de otro reproductor dice que dejó de sonar.
+fn stopped(parameters: &glib::Variant) -> bool {
+    let status = parameters
+        .get::<(String, glib::VariantDict, Vec<String>)>()
+        .and_then(|(_, changed, _)| changed.lookup::<String>("PlaybackStatus").ok().flatten());
+    status.is_some_and(|s| s != "Playing")
+}
+
+/// GNOME solo pasa las teclas a quien avisa que suena cuando el actual ya calló: si otro calla o se va, se repite.
+fn watch_others(bus: &gio::DBusConnection, sala: &Sala) -> [gio::SignalSubscription; 2] {
+    let repeat = |sala: Sala| {
+        move |bus: &gio::DBusConnection| {
+            let state = snapshot(&sala);
+            if state.playing {
+                announce(bus, &state, &["PlaybackStatus"]);
+            }
+        }
+    };
+    let (quiet, gone) = (repeat(sala.clone()), repeat(sala.clone()));
+    let changed = bus.subscribe_to_signal(
+        None,
+        Some("org.freedesktop.DBus.Properties"),
+        Some("PropertiesChanged"),
+        Some(PATH),
+        Some(PLAYER),
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let own = signal.connection.unique_name();
+            if own.as_deref() != Some(signal.sender_name) && stopped(signal.parameters) {
+                quiet(signal.connection);
+            }
+        },
+    );
+    let left = bus.subscribe_to_signal(
+        Some("org.freedesktop.DBus"),
+        Some("org.freedesktop.DBus"),
+        Some("NameOwnerChanged"),
+        Some("/org/freedesktop/DBus"),
+        Some(ROOT),
+        gio::DBusSignalFlags::MATCH_ARG0_NAMESPACE,
+        move |signal| {
+            if signal.parameters.get::<(String, String, String)>().is_some_and(|(_, _, new)| new.is_empty()) {
+                gone(signal.connection);
+            }
+        },
+    );
+    [changed, left]
+}
+
+/// Avisa por el bus de lo que cambió desde la vez anterior. Con `own`, al empezar a sonar pausa a los demás.
+fn publish(bus: &gio::DBusConnection, sala: &Sala, last: &mut (State, u64, Instant), own: Option<&'static str>) {
     let (state, position, now) = (snapshot(sala), sala.position_ms(), Instant::now());
     let (old, old_position, at) = std::mem::replace(last, (state.clone(), position, now));
     let changed = changes(&old, &state);
     if !changed.is_empty() {
-        let values = glib::VariantDict::new(None);
-        for name in changed {
-            if let Some(value) = property(name, &state) {
-                values.insert_value(name, &value);
-            }
-        }
-        let body = glib::Variant::tuple_from_iter([PLAYER.to_variant(), values.end(), Vec::<String>::new().to_variant()]);
-        let _ = bus.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", Some(&body));
+        announce(bus, &state, &changed);
+    }
+    if let Some(own) = own
+        && !old.playing
+        && state.playing
+    {
+        glib::spawn_future_local(pause_others(bus.clone(), own));
     }
     let elapsed = now.saturating_duration_since(at).as_millis() as u64;
     if jumped(&old, old_position, elapsed, &state, position) {
@@ -283,7 +370,13 @@ pub fn run(sala: &Sala, window: &gtk::ApplicationWindow, demo: bool) {
             }
             let last = RefCell::new((snapshot(&sala), sala.position_ms(), Instant::now()));
             let source = sala.clone();
-            sala.connect_changed(move || publish(&bus, &source, &mut last.borrow_mut()));
+            let watching = watch_others(&bus, &sala);
+            let pause = (!demo).then_some(name);
+            sala.connect_changed(move || {
+                // Las suscripciones viven lo que viva este aviso.
+                let _ = &watching;
+                publish(&bus, &source, &mut last.borrow_mut(), pause);
+            });
         },
         |_, _| {},
         |_, name| eprintln!("Sin teclas multimedia: no se pudo tomar el nombre {name}"),
@@ -302,6 +395,7 @@ mod tests {
                 artist: "Artista".into(),
                 album: "Álbum".into(),
                 cover_url: None,
+                thumb_url: None,
                 duration_ms: 200_000,
             }),
             playing: true,
@@ -401,6 +495,77 @@ mod tests {
         let mut other = state();
         other.track.as_mut().unwrap().uri = "spotify:track:xyz".into();
         assert!(!jumped(&now, 10_000, 0, &other, 0));
+    }
+
+    #[test]
+    fn spotify_playerctld_and_itself_are_never_paused() {
+        let names: Vec<String> = [
+            "org.mpris.MediaPlayer2.spoty",
+            "org.mpris.MediaPlayer2.spotify",
+            "org.mpris.MediaPlayer2.spotify.instance7",
+            "org.mpris.MediaPlayer2.playerctld",
+            "org.mpris.MediaPlayer2.brave.instance2",
+            "org.mpris.MediaPlayer2.spotifyd",
+            "org.gnome.Shell",
+            ":1.5",
+        ]
+        .map(String::from)
+        .into();
+        let found: Vec<_> = others(&names, "org.mpris.MediaPlayer2.spoty").collect();
+        assert_eq!(found, ["org.mpris.MediaPlayer2.brave.instance2", "org.mpris.MediaPlayer2.spotifyd"]);
+
+        let body = |status: &str| {
+            let changed = glib::VariantDict::new(None);
+            changed.insert("PlaybackStatus", status);
+            glib::Variant::tuple_from_iter([PLAYER.to_variant(), changed.end(), Vec::<String>::new().to_variant()])
+        };
+        assert!(stopped(&body("Paused")) && stopped(&body("Stopped")) && !stopped(&body("Playing")));
+        assert!(!stopped(&"otra cosa".to_variant()));
+    }
+
+    /// En un bus privado, con reproductores de mentiras.
+    #[test]
+    fn only_those_playing_are_asked_to_pause() {
+        let server = gio::TestDBus::new(gio::TestDBusFlags::NONE);
+        server.up();
+        let address = server.bus_address().unwrap();
+        let connect = || {
+            let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
+            gio::DBusConnection::for_address_sync(&address, flags, None, gio::Cancellable::NONE).unwrap()
+        };
+        let context = glib::MainContext::new();
+        let paused: std::rc::Rc<RefCell<Vec<&str>>> = Default::default();
+        context
+            .with_thread_default(|| {
+                let node = gio::DBusNodeInfo::for_xml(INTERFACES).unwrap();
+                let players = [("brave", "Playing"), ("vlc", "Paused"), ("spotify", "Playing")].map(|(who, status)| {
+                    let bus = connect();
+                    let log = paused.clone();
+                    bus.register_object(PATH, &node.lookup_interface(PLAYER).unwrap())
+                        .method_call(move |_, _, _, _, method, _, call| {
+                            assert_eq!(method, "Pause");
+                            log.borrow_mut().push(who);
+                            call.return_value(None);
+                        })
+                        .property(move |_, _, _, _, _| status.to_variant())
+                        .build()
+                        .unwrap();
+                    let (dbus, name) = ("org.freedesktop.DBus", format!("{ROOT}.{who}"));
+                    let args = (name, 0u32).to_variant();
+                    let flags = gio::DBusCallFlags::NONE;
+                    bus.call_sync(
+                        Some(dbus), "/org/freedesktop/DBus", dbus, "RequestName", Some(&args), None, flags, 1000,
+                        gio::Cancellable::NONE,
+                    )
+                    .unwrap();
+                    bus
+                });
+                context.block_on(pause_others(connect(), "org.mpris.MediaPlayer2.spoty"));
+                drop(players);
+            })
+            .unwrap();
+        assert_eq!(*paused.borrow(), ["brave"]);
+        server.down();
     }
 
     #[test]

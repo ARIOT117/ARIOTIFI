@@ -5,7 +5,7 @@ use crate::player::{self, Event, MAX_MESSAGE};
 use crate::ui::Repeat;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
+const INSTALLER: &str = include_str!("../scripts/instalar-soloist.sh");
+const LIFE_DAYS: i64 = 90;
 const RETRIES: u32 = 3;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
@@ -91,6 +93,35 @@ impl Problem {
     }
 }
 
+/// Instala o renueva Soloist con el script incrustado; lo que diga se descarta. Bloquea.
+pub fn install(mut bash: std::process::Command) -> bool {
+    let child = bash.arg("-s").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { return false };
+    let sent = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(INSTALLER.as_bytes()).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && sent
+}
+
+/// Lo que dice `--version` (incluye la fecha de compilación); no inicia sesión ni toca datos.
+pub fn version(bin: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new(bin).arg("--version").stdin(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned())
+}
+
+/// Días que le quedan a la compilación; `None` si ya venció o no se reconoce la fecha.
+pub fn days_left(version: &str, now: i64) -> Option<i64> {
+    // La salida real: `soloist 2.1.1.16 build 1798221707 (20261225) (gf827bc67b2) (linux/x86_64)`.
+    let built = version.split('(').find_map(|part| {
+        let (date, _) = part.split_once(')')?;
+        if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let number = |r: std::ops::Range<usize>| date[r].parse::<i32>().ok();
+        gtk::glib::DateTime::from_utc(number(0..4)?, number(4..6)?, number(6..8)?, 0, 0, 0.0).ok()
+    })?;
+    let left = built.to_unix() + LIFE_DAYS * 86_400 - now;
+    (left > 0).then(|| (left + 86_399) / 86_400)
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bin: PathBuf,
@@ -151,12 +182,22 @@ impl Soloist {
     pub fn send(&self, command: Command) {
         let _ = self.orders.send(command);
     }
+
+    /// Pide el cierre sin esperarlo.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Ya no queda proceso que esperar: soltarlo no bloquea.
+    pub fn finished(&self) -> bool {
+        self.supervisor.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for Soloist {
     /// Termina al proceso. Espera a lo sumo un par de segundos.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
         if let Some(thread) = self.supervisor.take() {
             let _ = thread.join();
         }
@@ -217,7 +258,7 @@ fn sender(orders: mpsc::Receiver<Command>, port: Port, events: Events) {
         let sent = port.is_some_and(|port| deliver(port, &command).is_ok());
         let _ = match command {
             Command::Volume(volume) if sent => events.send_blocking(Event::Volume(volume)),
-            Command::Volume(_) => events.send_blocking(Event::VolumeFailed),
+            Command::Volume(volume) => events.send_blocking(Event::VolumeFailed(volume)),
             _ if !sent => events.send_blocking(Event::Error("la orden no llegó".into())),
             _ => Ok(()),
         };
@@ -518,6 +559,54 @@ mod tests {
     }
 
     #[test]
+    fn days_left_come_from_the_build_date() {
+        let version = "soloist 2.1.1.16 build 1798221707 (20261225) (gf827bc67b2) (linux/x86_64)\n";
+        let day = |n: i64| gtk::glib::DateTime::from_utc(2026, 12, 25, 0, 0, 0.0).unwrap().to_unix() + n * 86_400;
+        assert_eq!(days_left(version, day(0)), Some(90));
+        assert_eq!(days_left(version, day(83)), Some(7));
+        assert_eq!(days_left(version, day(89) + 3600), Some(1));
+        assert_eq!(days_left(version, day(90)), None);
+        for unknown in ["", "soloist 2.1.1.16 (linux/x86_64)", "(20261345)", "build 1798221707"] {
+            assert_eq!(days_left(unknown, day(0)), None, "{unknown}");
+        }
+    }
+
+    /// El instalador de verdad por la entrada estándar, con un `curl` de mentiras.
+    #[test]
+    fn installer_replaces_the_binary_only_when_the_download_is_good() {
+        let dir = temp_dir("soloist-install");
+        std::fs::create_dir_all(dir.join("path")).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let write = |path: PathBuf, body: &str| {
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let tarball = dir.join("soloist.tar.gz");
+        write(dir.join("path/curl"), &format!(
+            "while [ $# -gt 1 ]; do [ \"$1\" = --output ] && exec cp {} \"$2\"; shift; done; exit 1",
+            tarball.display()
+        ));
+        let run = || {
+            let mut bash = std::process::Command::new("bash");
+            let path = format!("{}:/usr/bin:/bin", dir.join("path").display());
+            bash.env("PATH", path).env("XDG_DATA_HOME", dir.join("data"));
+            install(bash)
+        };
+        assert!(!run(), "sin descarga");
+        write(dir.join("new/soloist"), "cat >/dev/null; echo nuevo");
+        let packed = std::process::Command::new("tar")
+            .args(["-czf"]).arg(&tarball).arg("-C").arg(dir.join("new")).arg("soloist").status().unwrap();
+        assert!(packed.success());
+        assert!(run());
+        let bin = dir.join("data/spoty/bin/soloist");
+        let good = std::fs::read(&bin).unwrap();
+        std::fs::write(&tarball, "roto").unwrap();
+        assert!(!run());
+        assert_eq!(std::fs::read(&bin).unwrap(), good);
+        assert_eq!(std::fs::read_dir(dir.join("data/spoty")).unwrap().count(), 2, "sin restos de descarga");
+    }
+
+    #[test]
     fn messages() {
         assert_eq!(
             Command::Seek(30000).to_json(),
@@ -578,6 +667,13 @@ mod tests {
         let pid: u32 = std::fs::read_to_string(config.data.join("soloist.pid")).unwrap().trim().parse().unwrap();
         soloist.send(Command::Pause);
         assert!(received(&log).contains("pause"));
+        assert!(!soloist.finished());
+        soloist.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !soloist.finished() {
+            assert!(Instant::now() < deadline, "no terminó");
+            thread::sleep(Duration::from_millis(5));
+        }
         drop(soloist);
         assert!(gone(pid));
     }
@@ -593,7 +689,7 @@ mod tests {
             sender(queue, Arc::new(Mutex::new(port)), tx);
             let event = events.try_recv().unwrap();
             assert_eq!(matches!(event, Event::Volume(40)), confirmed);
-            assert_eq!(matches!(event, Event::VolumeFailed), !confirmed);
+            assert_eq!(matches!(event, Event::VolumeFailed(40)), !confirmed);
         }
     }
 

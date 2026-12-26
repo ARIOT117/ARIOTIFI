@@ -4,6 +4,7 @@ use crate::auth::{self, Auth, AuthError};
 use crate::ui::Track;
 use gtk::glib;
 use serde_json::{Value, json};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 const BASE: &str = "https://api.spotify.com/v1";
@@ -12,6 +13,31 @@ const MAX_BYTES: u64 = 4 << 20;
 const MAX_PAGES: usize = 40;
 /// Posiciones de Spotify que abarca cada llamada a `tracks`.
 pub const PAGE: u32 = 50;
+/// Canciones guardadas que se mandan por orden de reproducir.
+pub const QUEUE: usize = 100;
+
+// Uno para todas: la conexión se reutiliza. Una ociosa ya cerrada se descarta sola antes de usarla.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent("Spoty")
+        .http_status_as_error(false)
+        // El token no sigue redirecciones.
+        .max_redirects(0)
+        .build()
+        .into()
+});
+/// El id del reproductor "Spoty", para no preguntarlo en cada orden.
+static DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Las guardadas no son un contexto que la API reproduzca: se mandan las canciones.
+#[derive(Default)]
+pub struct Loaded {
+    /// Las que el disco ya tiene, desde la tocada.
+    pub uris: Vec<String>,
+    /// Posición de Spotify desde la que se piden las que falten, si quedan.
+    pub next: Option<u32>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -43,10 +69,11 @@ struct Api<'a> {
     base: &'a str,
     auth: &'a Auth,
     client_id: String,
+    device: &'a Mutex<Option<String>>,
 }
 
 fn api() -> Result<Api<'static>, ApiError> {
-    Ok(Api { base: BASE, auth: auth::shared(), client_id: auth::client_id()? })
+    Ok(Api { base: BASE, auth: auth::shared(), client_id: auth::client_id()?, device: &DEVICE })
 }
 
 /// Playlists y álbumes guardados, con "Canciones que te gustan" al frente. Bloquean todas: van en hilos de red.
@@ -64,8 +91,13 @@ pub fn search(q: &str) -> Result<Vec<Track>, ApiError> {
 }
 
 /// Reproduce `record` en el dispositivo "Spoty", desde `track_uri` si se da.
-pub fn play_in(record: &Record, track_uri: Option<&str>) -> Result<(), ApiError> {
-    api()?.play_in(record, track_uri)
+pub fn play_in(record: &Record, track_uri: Option<&str>, loaded: Loaded) -> Result<(), ApiError> {
+    api()?.play_in(record, track_uri, loaded)
+}
+
+/// Soloist arranca de nuevo: su id puede ser otro.
+pub fn forget_device() {
+    *DEVICE.lock().unwrap() = None;
 }
 
 pub fn last_played() -> Result<Option<Track>, ApiError> {
@@ -85,6 +117,10 @@ impl From<AuthError> for ApiError {
 
 fn escape(text: &str) -> glib::GString {
     glib::Uri::escape_string(text, None, false)
+}
+
+fn status(code: u16) -> ApiError {
+    ApiError::Other(format!("Spotify respondió {code}"))
 }
 
 fn unexpected() -> ApiError {
@@ -109,11 +145,11 @@ fn image(value: &Value) -> Option<String> {
     text(value.get("images")?.get(0)?, "url")
 }
 
-/// La más chica que mida 300 px o más; los mosaicos no dicen cuánto miden y sale la primera.
-fn cover(value: &Value) -> Option<String> {
+/// La más chica que mida `side` px o más; los mosaicos no dicen cuánto miden y sale la primera.
+fn cover(value: &Value, side: u64) -> Option<String> {
     let images = value.get("images")?.as_array()?;
     let width = |i: &&Value| i.get("width").and_then(Value::as_u64);
-    let fitting = images.iter().filter(|i| width(i).is_some_and(|w| w >= 300)).min_by_key(width);
+    let fitting = images.iter().filter(|i| width(i).is_some_and(|w| w >= side)).min_by_key(width);
     fitting.and_then(|i| text(i, "url")).or_else(|| image(value))
 }
 
@@ -132,6 +168,7 @@ fn track(value: &Value, album: Option<&Record>) -> Option<Track> {
         artist: artists(value),
         album: album.map(|r| r.title.clone()).or_else(|| text(own, "name")).unwrap_or_default(),
         cover_url: album.and_then(|r| r.cover_url.clone()).or_else(|| image(own)),
+        thumb_url: album.and_then(|r| r.cover_url.clone()).or_else(|| cover(own, 40)),
         duration_ms: value.get("duration_ms").and_then(Value::as_u64)?,
     })
 }
@@ -154,7 +191,7 @@ fn record(value: &Value, kind: Kind) -> Option<Record> {
         id: text(value, "id")?,
         title: text(value, "name")?,
         subtitle,
-        cover_url: cover(value),
+        cover_url: cover(value, 300),
         kind,
     })
 }
@@ -162,24 +199,16 @@ fn record(value: &Value, kind: Kind) -> Option<Record> {
 impl Api<'_> {
     /// Una petición con sesión. Un 401 renueva y reintenta una sola vez; lo demás no se repite.
     fn call(&self, url: &str, body: Option<&Value>) -> Result<Value, ApiError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(10)))
-            .user_agent("Spoty")
-            .http_status_as_error(false)
-            // El token no sigue redirecciones.
-            .max_redirects(0)
-            .build()
-            .into();
         let mut token = self.auth.token(&self.client_id, None)?;
         for retried in [false, true] {
             let bearer = format!("Bearer {token}");
             let sent = match body {
-                Some(body) => agent
+                Some(body) => AGENT
                     .put(url)
                     .header("authorization", &bearer)
                     .header("content-type", "application/json")
                     .send(body.to_string()),
-                None => agent.get(url).header("authorization", &bearer).call(),
+                None => AGENT.get(url).header("authorization", &bearer).call(),
             };
             let mut response = sent.map_err(|_| ApiError::Offline)?;
             match response.status().as_u16() {
@@ -198,7 +227,7 @@ impl Api<'_> {
                     let wait = response.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
                     return Err(ApiError::Wait(wait.unwrap_or(60)));
                 }
-                code => return Err(ApiError::Other(format!("Spotify respondió {code}"))),
+                code => return Err(status(code)),
             }
         }
         Err(ApiError::NeedsLogin)
@@ -286,30 +315,42 @@ impl Api<'_> {
             .flatten()
             .filter(|d| d.get("name").and_then(Value::as_str) == Some("Spoty"))
             .find_map(|d| text(d, "id"))
+            .inspect(|id| *self.device.lock().unwrap() = Some(id.clone()))
             .ok_or_else(|| ApiError::Other("Spotify todavía no ve el reproductor «Spoty»".into()))
     }
 
-    /// Hasta 100 canciones guardadas a partir de `first`: no son un contexto que la API reproduzca.
-    fn liked_from(&self, first: Option<&str>) -> Result<Vec<String>, ApiError> {
-        let mut uris = Vec::new();
-        self.pages("/me/tracks?limit=50", |item| {
-            if let Some(track) = entry(item)
-                && (!uris.is_empty() || first.is_none_or(|f| f == track.uri))
-            {
-                uris.push(track.uri);
+    /// Las ya cargadas y, si no llegan a `QUEUE`, las páginas que falten.
+    fn liked(&self, of: &Record, loaded: Loaded) -> Result<Vec<String>, ApiError> {
+        let Loaded { mut uris, mut next } = loaded;
+        // Tres páginas a lo sumo, aunque vengan con huecos.
+        for _ in 0..3 {
+            let Some(offset) = next.filter(|_| uris.len() < QUEUE) else { break };
+            match self.tracks(of, offset) {
+                Ok((found, more)) => {
+                    uris.extend(found.into_iter().map(|t| t.uri));
+                    next = more.then_some(offset + PAGE);
+                }
+                // Con lo que haya se puede empezar.
+                Err(_) if !uris.is_empty() => break,
+                Err(error) => return Err(error),
             }
-            uris.len() < 100
-        })?;
+        }
+        uris.truncate(QUEUE);
         if uris.is_empty() {
-            return Err(ApiError::Other("no encontré la canción en tus guardadas".into()));
+            return Err(ApiError::Other("no hay canciones que reproducir".into()));
         }
         Ok(uris)
     }
 
-    fn play_in(&self, of: &Record, track_uri: Option<&str>) -> Result<(), ApiError> {
-        let device = self.device()?;
+    fn play_in(&self, of: &Record, track_uri: Option<&str>, loaded: Loaded) -> Result<(), ApiError> {
+        let known = self.device.lock().unwrap().clone();
+        let mut fresh = known.is_none();
+        let mut device = match known {
+            Some(id) => id,
+            None => self.device()?,
+        };
         let body = match of.kind {
-            Kind::Liked => json!({ "uris": self.liked_from(track_uri)? }),
+            Kind::Liked => json!({ "uris": self.liked(of, loaded)? }),
             _ => {
                 let mut body = json!({ "context_uri": of.uri });
                 if let Some(uri) = track_uri {
@@ -318,8 +359,17 @@ impl Api<'_> {
                 body
             }
         };
-        let url = format!("{}/me/player/play?device_id={}", self.base, escape(&device));
-        self.call(&url, Some(&body)).map(drop)
+        loop {
+            let url = format!("{}/me/player/play?device_id={}", self.base, escape(&device));
+            match self.call(&url, Some(&body)) {
+                // El recordado ya no existe: se pregunta una vez más.
+                Err(error) if !fresh && error == status(404) => {
+                    *self.device.lock().unwrap() = None;
+                    (device, fresh) = (self.device()?, true);
+                }
+                done => return done.map(drop),
+            }
+        }
     }
 }
 
@@ -354,7 +404,7 @@ mod tests {
             }
         });
         let (auth, _) = signed_in(format!("{url}/token"));
-        let out = test(&Api { base: &url, auth: &auth, client_id: "id".into() });
+        let out = test(&Api { base: &url, auth: &auth, client_id: "id".into(), device: &Mutex::default() });
         let seen = seen.lock().unwrap().iter().filter(|r| !r.starts_with("POST /token")).cloned().collect();
         (out, seen)
     }
@@ -428,9 +478,13 @@ mod tests {
         let images = json!({ "images": [
             { "url": "grande", "width": 640 }, { "url": "media", "width": 300 }, { "url": "chica", "width": 64 },
         ] });
-        assert_eq!(cover(&images).as_deref(), Some("media"));
-        assert_eq!(cover(&json!({ "images": [{ "url": "unica", "width": null }] })).as_deref(), Some("unica"));
-        assert_eq!(cover(&json!({ "images": null })), None);
+        assert_eq!(cover(&images, 300).as_deref(), Some("media"));
+        assert_eq!(cover(&images, 40).as_deref(), Some("chica"));
+        let own = json!({ "type": "track", "uri": "spotify:track:t", "name": "t", "duration_ms": 1, "album": images });
+        let song = track(&own, None).unwrap();
+        assert_eq!((song.cover_url.as_deref(), song.thumb_url.as_deref()), (Some("grande"), Some("chica")));
+        assert_eq!(cover(&json!({ "images": [{ "url": "unica", "width": null }] }), 40).as_deref(), Some("unica"));
+        assert_eq!(cover(&json!({ "images": null }), 40), None);
     }
 
     #[test]
@@ -527,7 +581,7 @@ mod tests {
             }
         });
         let (auth, _) = signed_in(format!("{url}/token"));
-        let api = Api { base: &url, auth: &auth, client_id: "id".into() };
+        let api = Api { base: &url, auth: &auth, client_id: "id".into(), device: &Mutex::default() };
         assert!(matches!(api.last_played(), Err(ApiError::NeedsLogin)));
         let methods: Vec<_> = seen.lock().unwrap().iter().map(|r| r.split(' ').next().unwrap().to_string()).collect();
         assert_eq!(methods, ["POST", "GET", "POST", "GET"]);
@@ -569,43 +623,125 @@ mod tests {
         let (_, seen) = with(
             |request, _| if request.starts_with("PUT") { ("204 No Content".into(), String::new()) } else { devices() },
             |api| {
-                api.play_in(&record(Kind::Album, "a"), Some("spotify:track:t")).unwrap();
-                api.play_in(&record(Kind::Playlist, "p"), None).unwrap();
+                api.play_in(&record(Kind::Album, "a"), Some("spotify:track:t"), Loaded::default()).unwrap();
+                api.play_in(&record(Kind::Playlist, "p"), None, Loaded::default()).unwrap();
             },
         );
         assert!(seen[1].starts_with("PUT /me/player/play?device_id=d%201 "), "{}", seen[1]);
         assert_eq!(sent(&seen[1]), json!({ "context_uri": "spotify:x:a", "offset": { "uri": "spotify:track:t" } }));
-        assert_eq!(sent(&seen[3]), json!({ "context_uri": "spotify:x:p" }));
+        assert_eq!(seen.len(), 3);
+        assert_eq!(sent(&seen[2]), json!({ "context_uri": "spotify:x:p" }));
 
-        let (result, seen) = with(|_, _| ok(json!({ "devices": [] })), |api| api.play_in(&record(Kind::Album, "a"), None));
+        let (result, seen) = with(|_, _| ok(json!({ "devices": [] })), |api| api.play_in(&record(Kind::Album, "a"), None, Loaded::default()));
         assert!(matches!(result, Err(ApiError::Other(_))));
         assert_eq!(seen.len(), 1);
     }
 
-    #[test]
-    fn liked_songs_are_sent_as_a_hundred_uris_from_the_chosen_one() {
-        let answer = |request: &str, base: &str| {
+    /// Guardadas de 230 canciones; la página de `broken` falla.
+    fn liked_server(broken: &'static str) -> impl Fn(&str, &str) -> (String, String) {
+        move |request, _| {
             if request.starts_with("PUT") {
                 return ("204 No Content".into(), String::new());
             }
             if request.starts_with("GET /me/player/devices") {
                 return devices();
             }
-            let page = if let Some((_, n)) = request.split(' ').nth(1).unwrap().split_once("page=") {
-                n.parse().unwrap()
-            } else {
-                0
-            };
-            let items: Vec<_> = (page * 50..page * 50 + 50).map(|n| json!({ "track": song(&format!("s{n}")) })).collect();
-            ok(json!({ "items": items, "next": format!("{base}/me/tracks?page={}", page + 1) }))
-        };
-        for (chosen, first, pages) in [(Some("spotify:track:s60"), "spotify:track:s60", 4), (None, "spotify:track:s0", 2)] {
-            let (_, seen) = with(answer, |api| api.play_in(&record(Kind::Liked, ""), chosen).unwrap());
-            let uris = sent(seen.last().unwrap())["uris"].as_array().unwrap().clone();
-            assert_eq!((uris.len(), uris[0].as_str().unwrap()), (100, first));
-            assert_eq!(seen.iter().filter(|r| r.starts_with("GET /me/tracks")).count(), pages);
+            let offset: u32 = request.split_once("offset=").unwrap().1.split(' ').next().unwrap().parse().unwrap();
+            if !broken.is_empty() && request.contains(broken) {
+                return ("500 No".into(), "{}".into());
+            }
+            let items: Vec<_> = (offset..230.min(offset + PAGE)).map(|n| json!({ "track": song(&format!("s{n}")) })).collect();
+            ok(json!({ "items": items, "next": (offset + PAGE < 230).then_some("x") }))
         }
-        let (result, _) = with(answer, |api| api.play_in(&record(Kind::Liked, ""), Some("spotify:track:nada")));
+    }
+
+    fn loaded(from: u32, to: u32, next: Option<u32>) -> Loaded {
+        Loaded { uris: (from..to).map(|n| format!("spotify:track:s{n}")).collect(), next }
+    }
+
+    fn uris(from: u32, to: u32) -> Value {
+        json!({ "uris": loaded(from, to, None).uris })
+    }
+
+    #[test]
+    fn a_far_liked_song_already_loaded_costs_one_request() {
+        let ((), seen) = with(liked_server(""), |api| {
+            *api.device.lock().unwrap() = Some("d".into());
+            api.play_in(&record(Kind::Liked, ""), Some("spotify:track:s104"), loaded(104, 230, Some(230))).unwrap();
+        });
+        assert_eq!(seen.len(), 1);
+        assert_eq!(sent(&seen[0]), uris(104, 204));
+    }
+
+    #[test]
+    fn only_the_missing_liked_pages_are_asked_for() {
+        let ((), seen) = with(liked_server(""), |api| {
+            *api.device.lock().unwrap() = Some("d".into());
+            api.play_in(&record(Kind::Liked, ""), None, loaded(104, 150, Some(150))).unwrap();
+        });
+        let asked: Vec<_> = seen.iter().map(|r| r.split(' ').nth(1).unwrap()).collect();
+        assert_eq!(asked[..2], ["/me/tracks?limit=50&offset=150", "/me/tracks?limit=50&offset=200"]);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(sent(&seen[2]), uris(104, 204));
+
+        // Si una falla, suena lo que ya había; sin nada, se avisa.
+        let ((), seen) = with(liked_server("offset=150"), |api| {
+            *api.device.lock().unwrap() = Some("d".into());
+            api.play_in(&record(Kind::Liked, ""), None, loaded(104, 150, Some(150))).unwrap();
+        });
+        assert_eq!((seen.len(), sent(&seen[1])), (2, uris(104, 150)));
+        let (result, _) = with(liked_server("offset=0"), |api| {
+            api.play_in(&record(Kind::Liked, ""), None, loaded(0, 0, Some(0)))
+        });
         assert!(matches!(result, Err(ApiError::Other(_))));
+    }
+
+    #[test]
+    fn a_vanished_device_is_looked_up_again_once() {
+        let answer = |request: &str, _: &str| {
+            if request.starts_with("PUT") && request.contains("device_id=viejo") {
+                ("404 No".into(), "{}".into())
+            } else if request.starts_with("PUT") {
+                ("204 No Content".into(), String::new())
+            } else {
+                devices()
+            }
+        };
+        let ((), seen) = with(answer, |api| {
+            *api.device.lock().unwrap() = Some("viejo".into());
+            api.play_in(&record(Kind::Album, "a"), None, Loaded::default()).unwrap();
+            assert_eq!(api.device.lock().unwrap().as_deref(), Some("d 1"));
+        });
+        let methods: Vec<_> = seen.iter().map(|r| r.split(' ').next().unwrap()).collect();
+        assert_eq!(methods, ["PUT", "GET", "PUT"]);
+
+        // Recién preguntado y aun así 404: no hay bucle.
+        let (result, seen) = with(
+            |request, _| if request.starts_with("PUT") { ("404 No".into(), "{}".into()) } else { devices() },
+            |api| api.play_in(&record(Kind::Album, "a"), None, Loaded::default()),
+        );
+        assert_eq!((result, seen.len()), (Err(status(404)), 2));
+    }
+
+    #[test]
+    fn a_connection_closed_while_idle_is_not_reported_as_offline() {
+        use std::io::{Read, Write};
+        // Promete seguir abierta y la cierra.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        let (tokens, _) = fake(|_, _| token_reply("acceso", None, 3600));
+        let (auth, _) = signed_in(format!("{tokens}/token"));
+        let api = Api { base: &url, auth: &auth, client_id: "id".into(), device: &Mutex::default() };
+        for _ in 0..2 {
+            api.get("/x").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }

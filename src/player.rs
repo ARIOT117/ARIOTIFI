@@ -59,8 +59,8 @@ pub enum Event {
     State(Box<Playback>),
     Position(Anchor),
     Volume(u8),
-    /// La orden de volumen no llegó.
-    VolumeFailed,
+    /// La orden de volumen no llegó; lleva el que se pidió.
+    VolumeFailed(u8),
     Active(bool),
     Options { shuffle: bool, repeat: Repeat },
     #[allow(dead_code)] // Lo usará la cola.
@@ -140,6 +140,8 @@ fn track(entity: &Value) -> Option<Track> {
         title,
         artist: artists.join(", ").chars().take(MAX_TEXT).collect(),
         album: name(&decorations["parent"]["entity"]),
+        // La cola de Soloist no sale en filas: no hace falta otra.
+        thumb_url: cover_url.clone(),
         cover_url,
         duration_ms: number(&decorations["playback"]["duration_ms"]).min(MAX_DURATION),
     })
@@ -213,9 +215,11 @@ impl Volume {
         !touching && std::mem::replace(&mut self.shown, volume) != volume
     }
 
-    /// La orden no llegó: se vuelve a lo confirmado.
-    pub fn fail(&mut self) {
-        (self.shown, self.touched) = (self.confirmed, None);
+    /// La orden no llegó: se vuelve a lo confirmado, salvo que ya se haya pedido otro.
+    pub fn fail(&mut self, volume: u8) {
+        if self.shown == volume {
+            (self.shown, self.touched) = (self.confirmed, None);
+        }
     }
 }
 
@@ -267,7 +271,7 @@ impl Player {
             }
             // La orden falló: se vuelve a lo que dice Soloist.
             Event::Error(_) => self.hold = Hold::default(),
-            Event::VolumeFailed | Event::Problem(_) | Event::Queue(_) | Event::Ignored => {}
+            Event::VolumeFailed(_) | Event::Problem(_) | Event::Queue(_) | Event::Ignored => {}
         }
         self.settle(now, epoch_ms);
     }
@@ -458,12 +462,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_volume_failure_does_not_undo_a_newer_touch() {
+        let (mut v, now) = (Volume::new(60), Instant::now());
+        v.touch(65, now);
+        v.touch(70, now);
+        v.fail(65);
+        assert_eq!(v.shown, 70);
+        v.fail(70);
+        assert_eq!(v.shown, 60);
+    }
+
+    #[test]
     fn a_volume_that_never_arrived_goes_back() {
         let t0 = Instant::now();
         let mut v = Volume::new(60);
         v.touch(65, t0);
         assert_eq!((v.shown, v.confirmed), (65, 60));
-        v.fail();
+        v.fail(v.shown);
         assert_eq!((v.shown, v.confirmed), (60, 60));
         v.touch(65, t0);
         v.touch(70, t0);
@@ -471,7 +486,7 @@ mod tests {
         assert!(!v.confirm(65, t0));
         assert_eq!((v.shown, v.confirmed), (70, 65));
         // Falla el último: queda el que sí llegó.
-        v.fail();
+        v.fail(v.shown);
         assert_eq!((v.shown, v.confirmed), (65, 65));
         assert!(v.confirm(30, t0));
         assert_eq!((v.shown, v.confirmed), (30, 30));

@@ -3,7 +3,7 @@
 use super::disco::{Disco, Marks, placeholder};
 use super::portadas::Covers;
 use super::{muestra, textos};
-use crate::api::{self, ApiError, Kind, Record};
+use crate::api::{self, ApiError, Kind, Loaded, Record};
 use crate::auth::{self, AuthError};
 use gtk::prelude::*;
 use gtk::{accessible, gio, glib};
@@ -21,7 +21,7 @@ const GAP: i32 = 32;
 
 /// Avisa que la orden de reproducir ya se contestó.
 pub type Done = Box<dyn FnOnce()>;
-type Play = Box<dyn Fn(Record, Option<String>, Done)>;
+type Play = Box<dyn Fn(Record, Option<String>, Loaded, Done)>;
 
 /// Qué hace el botón de la pantalla de avisos.
 #[derive(Clone, Copy, PartialEq)]
@@ -146,16 +146,16 @@ fn changed(old: &[Record], new: &[Record]) -> (usize, usize, usize) {
 
 impl Coleccion {
     /// `demo` usa datos inventados, sin red ni sesión. `on_play` manda la orden y llama a `Done`.
-    pub fn new(demo: bool, on_play: impl Fn(Record, Option<String>, Done) + 'static) -> Coleccion {
+    pub fn new(demo: bool, on_play: impl Fn(Record, Option<String>, Loaded, Done) + 'static) -> Coleccion {
         let inner = Rc::new_cyclic(|weak: &std::rc::Weak<Inner>| {
             let covers = Covers::default();
             let order = weak.clone();
             let disco = Disco::new(
                 demo,
                 covers.clone(),
-                Box::new(move |record, track| {
+                Box::new(move |record, track, loaded| {
                     if let Some(ui) = order.upgrade() {
-                        Coleccion(ui).order(record, track);
+                        Coleccion(ui).order(record, track, loaded);
                     }
                 }),
             );
@@ -314,7 +314,12 @@ impl Coleccion {
     fn refresh(&self) {
         self.fetch(|coleccion, found| {
             if let Ok(records) = found {
-                coleccion.fill(records);
+                let root = &coleccion.0.root;
+                if records.is_empty() || root.visible_child_name().as_deref() == Some("notice") {
+                    coleccion.set(records);
+                } else {
+                    coleccion.fill(records);
+                }
             }
         });
     }
@@ -482,7 +487,7 @@ impl Coleccion {
         true
     }
 
-    fn order(&self, record: Record, track: Option<String>) {
+    fn order(&self, record: Record, track: Option<String>, loaded: Loaded) {
         if !self.0.pending.borrow_mut().start(&record.uri, track.as_deref()) {
             return;
         }
@@ -492,7 +497,7 @@ impl Coleccion {
             coleccion.0.pending.take();
             coleccion.mark();
         });
-        (self.0.play)(record, track, done);
+        (self.0.play)(record, track, loaded, done);
     }
 
     /// La canción que suena, para marcarla en la lista.
@@ -525,7 +530,8 @@ impl Coleccion {
     /// Recorre la repisa; solo para medir.
     #[cfg(debug_assertions)]
     pub fn adjustment(&self) -> gtk::Adjustment {
-        self.0.scroll.vadjustment()
+        let ui = &self.0;
+        if ui.root.visible_child_name().as_deref() == Some("disc") { ui.disco.adjustment() } else { ui.scroll.vadjustment() }
     }
 }
 

@@ -47,6 +47,7 @@ fn demo_tracks() -> Vec<Track> {
         artist: artist.into(),
         album: album.into(),
         cover_url: Some(format!("demo:{cover}")),
+        thumb_url: Some(format!("demo:{cover}")),
         duration_ms,
     })
     .collect()
@@ -119,6 +120,11 @@ struct Real {
     player: Player,
     logged_in: bool,
     problem: Option<Problem>,
+    install: Install,
+    /// Soloist se está relanzando: otro clic no lanza un segundo.
+    restarting: bool,
+    /// Días que le quedan a Soloist.
+    days: Option<i64>,
     recall: Recall,
     /// Cuándo se avisó la última orden fallida.
     told: Option<Instant>,
@@ -138,16 +144,41 @@ fn worth_telling(told: &mut Option<Instant>, now: Instant) -> bool {
     !quiet
 }
 
-fn explain(problem: &Problem) -> &'static str {
-    match problem {
-        Problem::NotInstalled => "Falta instalar el reproductor de Spotify",
-        Problem::NoKey => "Falta la clave de Spotify para poder reproducir",
-        Problem::NotPaired => {
-            "Falta vincular Spoty. Abre Spotify en tu teléfono, entra a la lista de dispositivos y elige «Spoty»"
-        }
-        Problem::Expired => "El reproductor de Spotify caducó. Hay que actualizarlo",
-        Problem::Stopped(_) => "El reproductor de Spotify se detuvo. Cierra Spoty y vuelve a abrirlo",
+/// Cómo va la instalación o actualización de Soloist.
+#[derive(Clone, Copy, PartialEq)]
+enum Install {
+    Idle,
+    Running,
+    Failed,
+}
+
+/// Texto, botón y si se puede pulsar, para la Sala sin reproductor.
+fn offer(problem: &Problem, install: Install) -> (&'static str, &'static str, bool) {
+    let (text, button) = ui::message(problem);
+    let new = *problem == Problem::NotInstalled;
+    if !new && *problem != Problem::Expired {
+        return (text, button, true);
     }
+    match install {
+        Install::Idle => (text, button, true),
+        Install::Running => (text, if new { "Instalando…" } else { "Actualizando…" }, false),
+        Install::Failed if new => {
+            ("No pude instalar el reproductor. Revisa tu conexión e intenta otra vez.", button, true)
+        }
+        Install::Failed => ("No pude actualizar el reproductor. Revisa tu conexión e intenta otra vez.", button, true),
+    }
+}
+
+/// El aviso de la última semana antes de caducar.
+fn expiry_notice(days: Option<i64>, install: Install) -> Option<(String, &'static str, bool)> {
+    let days = days.filter(|d| *d <= 7)?;
+    let unit = if days == 1 { "día" } else { "días" };
+    let text = format!("El reproductor de Spotify caduca en {days} {unit}");
+    Some(match install {
+        Install::Idle => (text, "Actualizar", true),
+        Install::Running => (text, "Actualizando…", false),
+        Install::Failed => ("No pude actualizar el reproductor".into(), "Actualizar", true),
+    })
 }
 
 impl Real {
@@ -165,8 +196,8 @@ impl Real {
                 }
             }
             Event::Volume(volume) => self.sala.reflect_volume(*volume),
-            Event::VolumeFailed => {
-                self.sala.volume_failed();
+            Event::VolumeFailed(volume) => {
+                self.sala.volume_failed(*volume);
                 self.tell_failure();
             }
             // El detalle de Soloist no va a la pantalla.
@@ -197,12 +228,17 @@ impl Real {
     }
 
     fn render(&self) {
+        let notice = expiry_notice(self.days, self.install).filter(|_| self.problem.is_none());
+        self.sala.set_notice(notice.as_ref().map(|(text, button, enabled)| (text.as_str(), *button, *enabled)));
+        self.sala.set_fix(None);
         let nothing = |text: &str, can_play| {
             self.sala.set_empty(text, can_play);
             self.sala.show(None, false, 0);
         };
         if let Some(problem) = &self.problem {
-            return nothing(explain(problem), false);
+            let (text, button, enabled) = offer(problem, self.install);
+            self.sala.set_fix(Some((button, enabled)));
+            return nothing(text, false);
         }
         if !self.logged_in {
             return nothing("Conectando con Spotify…", false);
@@ -226,6 +262,87 @@ impl Real {
     }
 }
 
+/// Arranca Soloist. El anterior, si lo había, ya tiene que haber terminado.
+fn start_soloist(running: &RefCell<Option<Soloist>>, events: &async_channel::Sender<Event>) -> Option<Problem> {
+    running.take();
+    api::forget_device();
+    match soloist::start(soloist::Config::standard(ui::sala::saved_volume()), events.clone()) {
+        Ok(soloist) => {
+            running.replace(Some(soloist));
+            None
+        }
+        Err(problem) => Some(problem),
+    }
+}
+
+/// Cuánto le queda al Soloist instalado; se pregunta fuera del hilo de la ventana.
+async fn days_left() -> Option<i64> {
+    let bin = soloist::Config::standard(0).bin;
+    let version = gio::spawn_blocking(move || soloist::version(&bin)).await.ok()??;
+    soloist::days_left(&version, (epoch_ms() / 1000) as i64)
+}
+
+/// Relanza Soloist. El anterior tarda en cerrar: se espera sin frenar la ventana y, mientras,
+/// sigue en `running` para que salir de la app también lo espere.
+fn restart(real: &Rc<RefCell<Real>>, running: &Rc<RefCell<Option<Soloist>>>, events: &async_channel::Sender<Event>) {
+    if let Some(old) = running.borrow().as_ref() {
+        old.stop();
+    }
+    {
+        let mut state = real.borrow_mut();
+        state.restarting = true;
+        (state.player, state.logged_in, state.problem) = (Player::default(), false, None);
+        state.render();
+    }
+    let (real, running, events) = (real.clone(), running.clone(), events.clone());
+    glib::spawn_future_local(async move {
+        while running.borrow().as_ref().is_some_and(|old| !old.finished()) {
+            glib::timeout_future(Duration::from_millis(50)).await;
+        }
+        let mut state = real.borrow_mut();
+        // Lo que el anterior haya dicho al irse ya no vale.
+        (state.restarting, state.player, state.logged_in) = (false, Player::default(), false);
+        state.problem = start_soloist(&running, &events);
+        state.render();
+    });
+}
+
+/// El botón del aviso: instala o actualiza si eso es lo que falta; si no, reintenta.
+fn fix(real: &Rc<RefCell<Real>>, running: &Rc<RefCell<Option<Soloist>>>, events: &async_channel::Sender<Event>) {
+    {
+        let mut state = real.borrow_mut();
+        match state.problem {
+            _ if state.restarting => return,
+            Some(Problem::NoKey | Problem::NotPaired | Problem::Stopped(_)) => {
+                drop(state);
+                return restart(real, running, events);
+            }
+            _ if state.install == Install::Running => return,
+            _ => state.install = Install::Running,
+        }
+        state.render();
+    }
+    let (real, running, events) = (real.clone(), running.clone(), events.clone());
+    glib::spawn_future_local(async move {
+        let done = gio::spawn_blocking(|| soloist::install(std::process::Command::new("bash"))).await;
+        if !done.unwrap_or(false) {
+            let mut state = real.borrow_mut();
+            state.install = Install::Failed;
+            return state.render();
+        }
+        let days = days_left().await;
+        let mut state = real.borrow_mut();
+        (state.install, state.days) = (Install::Idle, days);
+        if matches!(state.problem, Some(Problem::Expired | Problem::NotInstalled)) {
+            drop(state);
+            return restart(&real, &running, &events);
+        }
+        // Hay música: no se interrumpe.
+        state.sala.notify("Listo. El reproductor nuevo entra la próxima vez que se inicie");
+        state.render();
+    });
+}
+
 /// Conecta la Sala y Buscar con Soloist. Lo que arranque queda en `running` hasta cerrar.
 fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Soloist>>>) {
     sala.enable_spotify();
@@ -234,15 +351,26 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
         player: Player::default(),
         logged_in: false,
         problem: None,
+        install: Install::Idle,
+        restarting: false,
+        days: None,
         recall: Recall::default(),
         told: None,
     }));
     let (events, incoming) = async_channel::unbounded();
-    match soloist::start(soloist::Config::standard(ui::sala::saved_volume()), events) {
-        Ok(soloist) => _ = running.replace(Some(soloist)),
-        Err(problem) => real.borrow_mut().problem = Some(problem),
-    }
+    let problem = start_soloist(running, &events);
+    real.borrow_mut().problem = problem;
     real.borrow().render();
+
+    let target = real.clone();
+    glib::spawn_future_local(async move {
+        let days = days_left().await;
+        target.borrow_mut().days = days;
+        target.borrow().render();
+    });
+
+    let (target, shared, sender) = (real.clone(), running.clone(), events);
+    sala.connect_fix(move || fix(&target, &shared, &sender));
 
     let target = real.clone();
     glib::spawn_future_local(async move {
@@ -265,7 +393,7 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
         let mut real = state.borrow_mut();
         let soloist = soloist.borrow();
         if let Some(problem) = &real.problem {
-            return Err(explain(problem));
+            return Err(ui::message(problem).0);
         }
         let Some(soloist) = soloist.as_ref().filter(|_| real.logged_in) else {
             return Err("Conectando con Spotify…");
@@ -286,7 +414,10 @@ fn connect_spotify(sala: &Sala, buscar: &Buscar, running: &Rc<RefCell<Option<Sol
         };
         match running.borrow().as_ref() {
             Some(soloist) => orders.into_iter().for_each(|order| soloist.send(order)),
-            None => real.borrow().sala.volume_failed(),
+            None => {
+                let sala = real.borrow().sala.clone();
+                sala.volume_failed(sala.volume());
+            }
         }
         real.borrow().render();
         // Si no llega confirmación, se vuelve a lo que diga Soloist.
@@ -354,7 +485,7 @@ fn main() -> glib::ExitCode {
                 Ok(())
             });
             let target = sala.clone();
-            let coleccion = Coleccion::new(true, move |record, uri, done| {
+            let coleccion = Coleccion::new(true, move |record, uri, _, done| {
                 let tracks = ui::demo_tracks_of(&record, uri.as_deref());
                 state.borrow_mut().play(tracks, uri.as_deref());
                 state.borrow().show(&target, 0);
@@ -364,10 +495,10 @@ fn main() -> glib::ExitCode {
             (coleccion, window, foco)
         } else {
             let target = sala.clone();
-            let coleccion = Coleccion::new(false, move |record, uri, done| {
+            let coleccion = Coleccion::new(false, move |record, uri, loaded, done| {
                 let sala = target.clone();
                 glib::spawn_future_local(async move {
-                    let result = gio::spawn_blocking(move || api::play_in(&record, uri.as_deref())).await;
+                    let result = gio::spawn_blocking(move || api::play_in(&record, uri.as_deref(), loaded)).await;
                     done();
                     match result {
                         Ok(Ok(())) => {}
@@ -411,6 +542,44 @@ mod tests {
         let shown: Vec<bool> = [0, 100, 200, 3900].map(|ms| worth_telling(&mut told, at(ms))).into();
         assert_eq!(shown, [true, false, false, false]);
         assert!(worth_telling(&mut told, at(4100)));
+    }
+
+    #[test]
+    fn every_problem_says_what_happened_and_offers_a_button() {
+        use Problem::*;
+        for problem in [NotInstalled, NoKey, NotPaired, Expired, Stopped("código 1".into())] {
+            let (text, button) = ui::message(&problem);
+            assert!(!text.is_empty() && !button.is_empty(), "{problem:?}");
+        }
+        assert_eq!(ui::message(&Expired), ("Tu copia de Soloist caducó.", "Actualizar"));
+    }
+
+    #[test]
+    fn installing_turns_the_button_off_and_a_failure_allows_another_try() {
+        use Install::*;
+        use Problem::*;
+        assert_eq!(offer(&Expired, Idle), ("Tu copia de Soloist caducó.", "Actualizar", true));
+        assert_eq!(offer(&Expired, Running).1, "Actualizando…");
+        assert!(!offer(&Expired, Running).2);
+        assert_eq!(offer(&NotInstalled, Running).1, "Instalando…");
+        let (text, button, enabled) = offer(&Expired, Failed);
+        assert!(text.starts_with("No pude actualizar") && button == "Actualizar" && enabled);
+        assert!(offer(&NotInstalled, Failed).0.starts_with("No pude instalar"));
+        // Lo demás no depende de la instalación.
+        assert_eq!(offer(&NoKey, Failed), (ui::message(&NoKey).0, "Reintentar", true));
+    }
+
+    #[test]
+    fn warns_only_in_the_last_week() {
+        use Install::*;
+        assert_eq!(expiry_notice(None, Idle), None);
+        assert_eq!(expiry_notice(Some(8), Idle), None);
+        let text = |days| expiry_notice(Some(days), Idle).unwrap().0;
+        assert_eq!(text(7), "El reproductor de Spotify caduca en 7 días");
+        assert_eq!(text(1), "El reproductor de Spotify caduca en 1 día");
+        assert_eq!(expiry_notice(Some(5), Running).unwrap().1, "Actualizando…");
+        assert!(!expiry_notice(Some(5), Running).unwrap().2);
+        assert!(expiry_notice(Some(5), Failed).unwrap().0.starts_with("No pude actualizar"));
     }
 
     #[test]

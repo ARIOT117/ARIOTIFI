@@ -64,6 +64,10 @@ button.title-link:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); ou
   font-size: 13px; font-weight: 600; font-feature-settings: "tnum";
 }
 
+.pill.notice { padding: 1px 4px 1px 12px; border-radius: 99px; }
+.notice button.retry { min-height: 0; padding: 2px 12px; }
+button.retry:disabled { color: rgba(255, 255, 255, .55); }
+
 /* El margen negativo da aire sin que la barra crezca. */
 .pill { margin: -3px 0; padding: 5px 8px; border-radius: 14px; background: rgba(0, 0, 0, .35); }
 .pill button.title-link { padding: 0 6px 0 0; border-radius: 8px; }
@@ -87,6 +91,7 @@ listview.songs > row:hover { background: rgba(255, 255, 255, .08); }
 listview.songs > row:focus-visible { outline: 2px solid rgba(255, 255, 255, .7); outline-offset: -2px; }
 .row { min-height: 52px; padding: 0 12px; }
 .row .time { color: rgba(255, 255, 255, .58); }
+.row .number { font-size: 13px; font-feature-settings: "tnum"; color: rgba(255, 255, 255, .58); }
 .row.playing .song { font-weight: 800; }
 
 /* Buscar: una capa sobre el cuarto. */

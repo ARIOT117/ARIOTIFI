@@ -10,6 +10,8 @@ use std::rc::Rc;
 
 /// Lado máximo decodificado: cubre la celda y la portada del disco abierto.
 const SIDE: i32 = 300;
+/// Miniatura de fila: 40 px, al doble para pantallas densas.
+const THUMB: i32 = 80;
 const PARALLEL: usize = 6;
 const KEPT: usize = 96;
 
@@ -64,8 +66,15 @@ struct State {
     last_id: u32,
 }
 
-#[derive(Clone, Default)]
-pub struct Covers(Rc<RefCell<State>>);
+/// El estado y el lado al que se decodifica.
+#[derive(Clone)]
+pub struct Covers(Rc<RefCell<State>>, i32);
+
+impl Default for Covers {
+    fn default() -> Covers {
+        Covers(Rc::default(), SIDE)
+    }
+}
 
 /// Promedia bloques de píxeles RGBA: reducir sin dientes.
 fn average(source: &[u8], (w, h): (usize, usize), stride: usize, (dw, dh): (usize, usize)) -> Vec<u8> {
@@ -104,15 +113,20 @@ pub fn shrink(texture: gdk::Texture, side: i32) -> gdk::Texture {
 }
 
 /// Bloquea: va en un hilo aparte.
-fn load(url: &str) -> Option<gdk::Texture> {
+fn load(url: &str, side: i32) -> Option<gdk::Texture> {
     let texture = match demo_cover(url) {
         Some(png) => gdk::Texture::from_bytes(&glib::Bytes::from_static(png)),
         None => gdk::Texture::from_filename(covers::fetch(url)?),
     };
-    Some(shrink(texture.ok()?, SIDE))
+    Some(shrink(texture.ok()?, side))
 }
 
 impl Covers {
+    /// Aparte de las grandes: no las sacan de memoria ni las hacen esperar.
+    pub fn thumbs() -> Covers {
+        Covers(Rc::default(), THUMB)
+    }
+
     /// Un número propio para cada lugar que enseña portadas.
     pub fn place(&self) -> u32 {
         let mut state = self.0.borrow_mut();
@@ -141,10 +155,10 @@ impl Covers {
     fn pump(&self) {
         loop {
             let Some(url) = self.0.borrow_mut().queue.next() else { return };
-            let covers = self.clone();
+            let (covers, side) = (self.clone(), self.1);
             glib::spawn_future_local(async move {
                 let address = url.clone();
-                let loaded = gio::spawn_blocking(move || load(&address)).await.ok().flatten();
+                let loaded = gio::spawn_blocking(move || load(&address, side)).await.ok().flatten();
                 let mut state = covers.0.borrow_mut();
                 let waiting = state.queue.done(&url);
                 if let Some(texture) = loaded {

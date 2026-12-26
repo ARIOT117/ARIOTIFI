@@ -4,6 +4,7 @@ use crate::api::ApiError;
 use crate::auth::AuthError;
 
 fn wait(seconds: u64) -> String {
+    let seconds = seconds.max(1);
     let unit = if seconds == 1 { "segundo" } else { "segundos" };
     format!("Spotify pide esperar {seconds} {unit}")
 }
@@ -67,6 +68,7 @@ mod tests {
     #[test]
     fn error_texts() {
         assert_eq!(library(&ApiError::Wait(1)), "Spotify pide esperar 1 segundo");
+        assert_eq!(library(&ApiError::Wait(0)), "Spotify pide esperar 1 segundo");
         assert_eq!(play(&ApiError::Wait(7)), "Spotify pide esperar 7 segundos");
         assert_eq!(list(&ApiError::NotAllowed), "Spotify no deja abrir esta lista desde Spoty");
         assert!(library(&ApiError::Offline).starts_with("Sin internet"));

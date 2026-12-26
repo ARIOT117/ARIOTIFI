@@ -81,10 +81,12 @@ pub fn wave(cr: &Context, w: f64, h: f64, fraction: f64, phase: f64, amplitude: 
         return Ok(());
     }
     cr.move_to(pad, cy);
-    let mut x = 0.5;
+    // Más fino no se distingue y cairo tarda más del doble en cada cuadro.
+    let step = 1.5;
+    let mut x = step;
     while x <= len {
         cr.line_to(pad + x, cy + wave_y(x, len, phase, amplitude));
-        x += 0.5;
+        x += step;
     }
     cr.line_to(head, cy);
     cr.stroke()

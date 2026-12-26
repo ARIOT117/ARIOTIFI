@@ -46,8 +46,8 @@ impl Wanted {
 /// Qué decir cuando el servicio pide esperar; más de una hora no se cuenta en segundos.
 fn busy(seconds: u64) -> String {
     let when = match seconds {
-        1 => "en 1 segundo".to_string(),
-        0..=3600 => format!("en {seconds} segundos"),
+        0 | 1 => "en 1 segundo".to_string(),
+        2..=3600 => format!("en {seconds} segundos"),
         _ => "más tarde".to_string(),
     };
     format!("El servicio de letras está ocupado. Prueba {when}")
@@ -313,7 +313,7 @@ impl Letra {
             LyricsError::Wait(s) => self.tell(&busy(s), true),
             LyricsError::Other(detail) => {
                 eprintln!("Letra: {detail}");
-                self.tell("No pude leer la letra. Intenta de nuevo", true);
+                self.tell("El servicio de letras falló. Intenta de nuevo", true);
             }
         }
     }
@@ -551,6 +551,7 @@ mod tests {
             artist: "a".into(),
             album: "b".into(),
             cover_url: None,
+            thumb_url: None,
             duration_ms: 1000,
         };
         let mut wanted = Wanted::default();
@@ -569,6 +570,7 @@ mod tests {
     #[test]
     fn waiting_messages() {
         assert!(busy(1).ends_with("en 1 segundo"));
+        assert!(busy(0).ends_with("en 1 segundo"));
         assert!(busy(3600).ends_with("en 3600 segundos"));
         assert!(busy(3601).ends_with("Prueba más tarde"));
     }

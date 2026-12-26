@@ -2,7 +2,7 @@
 
 use super::portadas::Covers;
 use super::{Track, muestra, textos};
-use crate::api::{self, ApiError, Kind, Record};
+use crate::api::{self, ApiError, Kind, Loaded, Record};
 use crate::paint;
 use gtk::prelude::*;
 use gtk::{accessible, gio, glib};
@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 /// Páginas vacías seguidas antes de darse por vencido (2000 huecos).
 const MAX_EMPTY: u32 = 40;
 /// Se pide la siguiente página cuando falta menos que esto por recorrer.
-const NEAR: f64 = 600.0;
+const NEAR: f64 = 2000.0;
 
 /// Por dónde va la lista. `offset` avanza por posiciones de Spotify, no por canciones recibidas.
 struct Pager {
@@ -54,7 +54,11 @@ impl Pager {
 
 struct Row {
     child: gtk::Box,
+    number: gtk::Label,
     mark: gtk::DrawingArea,
+    art: gtk::Overlay,
+    image: gtk::Image,
+    place: u32,
     title: gtk::Label,
     artist: gtk::Label,
     time: gtk::Label,
@@ -70,7 +74,7 @@ pub struct Marks {
     pub pending: Option<(String, Option<String>)>,
 }
 
-type Play = Box<dyn Fn(Record, Option<String>)>;
+type Play = Box<dyn Fn(Record, Option<String>, Loaded)>;
 
 struct Inner {
     root: gtk::Box,
@@ -80,6 +84,7 @@ struct Inner {
     image: gtk::Image,
     place: u32,
     covers: Covers,
+    thumbs: Covers,
     title: gtk::Label,
     title_button: gtk::Button,
     subtitle: gtk::Label,
@@ -102,6 +107,26 @@ struct Inner {
     needs_login: RefCell<Option<Box<dyn Fn()>>>,
 }
 
+impl Inner {
+    /// La fila que se armó para esta celda.
+    fn row(&self, item: &gtk::ListItem) -> Option<Rc<Row>> {
+        self.rows.borrow().iter().find(|r| Some(r.child.upcast_ref()) == item.child().as_ref()).cloned()
+    }
+
+    /// En las guardadas, lo ya cargado desde la fila `from` (por posición: puede haber repetidas).
+    fn ahead(&self, from: u32) -> Loaded {
+        if self.record.borrow().as_ref().is_none_or(|r| r.kind != Kind::Liked) {
+            return Loaded::default();
+        }
+        let songs = (from..self.store.n_items()).filter_map(|i| self.store.item(i).and_downcast::<glib::BoxedAnyObject>());
+        let pager = self.pager.borrow();
+        Loaded {
+            uris: songs.take(api::QUEUE).map(|t| t.borrow::<Track>().uri.clone()).collect(),
+            next: pager.more.then_some(pager.offset),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Disco(Rc<Inner>);
 
@@ -115,6 +140,18 @@ fn label(class: &str) -> gtk::Label {
         .build();
     label.add_css_class(class);
     label
+}
+
+/// Portada pequeña de una canción, con la nota mientras no la hay.
+pub(super) fn thumb() -> (gtk::Overlay, gtk::Image) {
+    let blank = gtk::DrawingArea::builder().content_width(40).content_height(40).build();
+    placeholder(&blank, false);
+    let image = gtk::Image::builder().pixel_size(40).build();
+    image.add_css_class("thumb");
+    image.set_overflow(gtk::Overflow::Hidden);
+    let art = gtk::Overlay::builder().child(&blank).valign(gtk::Align::Center).build();
+    art.add_overlay(&image);
+    (art, image)
 }
 
 /// Fila de canción: algo delante, título y artista, y la duración.
@@ -246,6 +283,7 @@ impl Disco {
             image,
             place: covers.place(),
             covers,
+            thumbs: Covers::thumbs(),
             title,
             title_button,
             subtitle,
@@ -274,6 +312,11 @@ impl Disco {
         &self.0.root
     }
 
+    #[cfg(debug_assertions)]
+    pub fn adjustment(&self) -> gtk::Adjustment {
+        self.0.scroll.vadjustment()
+    }
+
     pub fn back_button(&self) -> &gtk::Button {
         &self.0.back
     }
@@ -287,10 +330,26 @@ impl Disco {
         let weak = Rc::downgrade(ui);
         factory.connect_setup(move |_, item| {
             let (Some(ui), Some(item)) = (weak.upgrade(), item.downcast_ref::<gtk::ListItem>()) else { return };
-            let mark = gtk::DrawingArea::builder().content_width(17).content_height(13).valign(gtk::Align::Center).build();
-            let (child, title, artist, time) = song_row(&mark);
+            // Caben cuatro cifras: el título no se mueve de una fila a otra.
+            let number = gtk::Label::builder().xalign(1.0).width_chars(4).build();
+            number.add_css_class("number");
+            let mark = gtk::DrawingArea::builder()
+                .content_width(17)
+                .content_height(13)
+                .halign(gtk::Align::End)
+                .valign(gtk::Align::Center)
+                .build();
+            // Las barritas ocupan el lugar del número.
+            let position = gtk::Overlay::builder().child(&number).build();
+            position.add_overlay(&mark);
+            let (art, image) = thumb();
+            let lead = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+            lead.append(&position);
+            lead.append(&art);
+            let (child, title, artist, time) = song_row(&lead);
             item.set_child(Some(&child));
-            let row = Rc::new(Row { child, mark, title, artist, time, uri: RefCell::default(), duration: Cell::new(0) });
+            let (uri, duration, place) = (RefCell::default(), Cell::new(0), ui.thumbs.place());
+            let row = Rc::new(Row { child, number, mark, art, image, place, title, artist, time, uri, duration });
             let (weak_ui, weak_row) = (Rc::downgrade(&ui), Rc::downgrade(&row));
             row.mark.set_draw_func(move |_, cr, _, height| {
                 let (Some(ui), Some(row)) = (weak_ui.upgrade(), Weak::upgrade(&weak_row)) else { return };
@@ -306,10 +365,12 @@ impl Disco {
             let (Some(ui), Some(item)) = (weak.upgrade(), item.downcast_ref::<gtk::ListItem>()) else { return };
             let Some(track) = item.item().and_downcast::<glib::BoxedAnyObject>() else { return };
             let track = track.borrow::<Track>();
-            let Some(row) = ui.rows.borrow().iter().find(|r| Some(r.child.upcast_ref()) == item.child().as_ref()).cloned()
-            else {
-                return;
-            };
+            let Some(row) = ui.row(item) else { return };
+            // En un álbum sería la misma en todas.
+            let album = ui.record.borrow().as_ref().is_some_and(|r| r.kind == Kind::Album);
+            row.art.set_visible(!album);
+            ui.thumbs.show(row.place, &row.image, track.thumb_url.as_deref().filter(|_| !album));
+            row.number.set_label(&(item.position() + 1).to_string());
             let other = ui.record.borrow().as_ref().is_none_or(|r| r.subtitle != track.artist);
             row.uri.replace(track.uri.clone());
             row.duration.set(track.duration_ms);
@@ -322,6 +383,14 @@ impl Disco {
             Disco(ui.clone()).mark(&row);
         });
 
+        let weak = Rc::downgrade(ui);
+        factory.connect_unbind(move |_, item| {
+            let (Some(ui), Some(item)) = (weak.upgrade(), item.downcast_ref::<gtk::ListItem>()) else { return };
+            if let Some(row) = ui.row(item) {
+                ui.thumbs.show(row.place, &row.image, None);
+            }
+        });
+
         let play = Rc::new(play);
         let weak = Rc::downgrade(ui);
         let order = play.clone();
@@ -330,14 +399,15 @@ impl Disco {
             let uri = ui.store.item(position).and_downcast::<glib::BoxedAnyObject>().map(|t| t.borrow::<Track>().uri.clone());
             let record = ui.record.borrow().clone();
             if let (Some(record), Some(uri)) = (record, uri) {
-                order(record, Some(uri));
+                order(record, Some(uri), ui.ahead(position));
             }
         });
         let weak = Rc::downgrade(ui);
         ui.play.connect_clicked(move |_| {
-            let record = weak.upgrade().and_then(|ui| ui.record.borrow().clone());
+            let Some(ui) = weak.upgrade() else { return };
+            let record = ui.record.borrow().clone();
             if let Some(record) = record {
-                play(record, None);
+                play(record, None, ui.ahead(0));
             }
         });
 
@@ -489,6 +559,7 @@ impl Disco {
         // Para el lector de pantalla: las barritas no dicen nada.
         row.mark.update_property(&[accessible::Property::Label(if playing { "Sonando" } else { "" })]);
         row.mark.queue_draw();
+        row.number.set_opacity(if playing { 0.0 } else { 1.0 });
     }
 
     fn paint_play(&self) {
