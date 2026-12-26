@@ -4,7 +4,7 @@ Esta es la configuración y la implementación del widget de la captura: una pí
 
 ![Widget de la captura aportada](../docs/capturas/widget/captura-aportada.png)
 
-El repositorio original de ARIOTIFI aún no incluía esta extensión. Esta entrega añade la copia del directorio instalado `flower-music@ariot117`, incluidos los ajustes locales pendientes de commit. No sustituye el tema de Spotify ni requiere Spicetify para funcionar: controla reproductores MPRIS, con prioridad para Spotify.
+El repositorio original de ARIOTIFI aún no incluía esta extensión. Esta entrega añade la copia del directorio instalado `flower-music@ariot117`, incluidos los ajustes locales pendientes de commit. No sustituye el tema de Spotify ni requiere Spicetify para funcionar: controla reproductores MPRIS, con prioridad para Spoty (`org.mpris.MediaPlayer2.spoty`) y después Spotify.
 
 ## Requisitos y configuración
 
@@ -41,7 +41,7 @@ mkdir -p "$HOME/.local/share/gnome-shell/extensions/flower-music@ariot117"
 cp -a widget/flower-music@ariot117/. "$HOME/.local/share/gnome-shell/extensions/flower-music@ariot117/"
 ```
 
-Cierra sesión, vuelve a entrar y activa la extensión con los comandos anteriores. Pulsa la píldora para abrir el desplegable. Sus controles usan el reproductor MPRIS disponible; no inicia sesión en Spotify ni almacena sus credenciales.
+Cierra sesión, vuelve a entrar y activa la extensión con los comandos anteriores. Pulsa la píldora para abrir el desplegable; la portada o el título abren la ventana del reproductor. Sus controles usan el reproductor MPRIS disponible; no inicia sesión en Spotify ni almacena sus credenciales.
 
 Para restaurar una instalación por script:
 

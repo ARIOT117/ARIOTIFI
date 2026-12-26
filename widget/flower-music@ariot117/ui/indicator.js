@@ -4,12 +4,13 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {Mpris} from '../mpris.js';
+import {Mpris, SPOTY} from '../mpris.js';
 import {Artwork} from '../artwork-cache.js';
 import {area, background, cover, play, wave, fmt, TAU, clamp} from './paint.js';
 
@@ -131,8 +132,9 @@ export const Indicator = GObject.registerClass(class FlowerMusicIndicator extend
         this.popup.add_child(this.backdrop);
         const content = new St.BoxLayout({style_class: 'flower-content', x_expand: true, y_expand: true});
         this.bigCover = area(128, 128, (cr, w, h) => cover(cr, w, h, this.art),
-            {y_align: Clutter.ActorAlign.CENTER, style_class: 'flower-album'});
-        content.add_child(this.bigCover);
+            {style_class: 'flower-album'});
+        this.coverButton = this.openButton(this.bigCover, 'flower-open flower-open-cover');
+        content.add_child(this.coverButton);
         const details = vertical({style_class: 'flower-details', width: 224,
             y_align: Clutter.ActorAlign.CENTER, x_expand: true});
         const header = new St.BoxLayout({style_class: 'flower-header'});
@@ -154,7 +156,9 @@ export const Indicator = GObject.registerClass(class FlowerMusicIndicator extend
         details.add_child(header);
         this.title = label('', 'flower-title');
         this.artist = label('', 'flower-artist');
-        details.add_child(this.title);
+        this.titleButton = this.openButton(this.title, 'flower-open flower-open-title');
+        this.titleButton.x_align = Clutter.ActorAlign.START;
+        details.add_child(this.titleButton);
         details.add_child(this.artist);
         const progress = vertical({style_class: 'flower-progress-wrap'});
         this.progress = area(224, 12, (cr, w, h) => wave(cr, w, h, this.fraction(),
@@ -217,10 +221,26 @@ export const Indicator = GObject.registerClass(class FlowerMusicIndicator extend
         this.tick();
     }
 
+    openButton(child, style) {
+        const b = new St.Button({child, style_class: style, can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER});
+        b.connect('clicked', () => this.openPlayer());
+        return b;
+    }
+
+    openPlayer() {
+        const name = this.mpris.active?.name;
+        // Raise on Wayland may only post a notification, so Spoty is activated by the shell.
+        if (name === SPOTY)
+            Shell.AppSystem.get_default().lookup_app('io.github.ariot117.Spoty.desktop')?.activate();
+        else this.mpris.raise();
+        this.menu.close();
+    }
+
     destroyPopup() {
         if (!this.popup) return;
         this.popupItem.destroy();
-        for (const key of ['popupItem', 'popup', 'backdrop', 'bigCover', 'eq', 'playerLabel',
+        for (const key of ['popupItem', 'popup', 'backdrop', 'bigCover', 'coverButton', 'titleButton', 'eq', 'playerLabel',
             'title', 'artist', 'progress', 'elapsed', 'total', 'shuffle', 'previous',
             'playDrawing', 'playButton', 'next', 'repeat']) this[key] = null;
         this.amplitude = 0;
@@ -231,8 +251,11 @@ export const Indicator = GObject.registerClass(class FlowerMusicIndicator extend
         const metadata = state.metadata;
         this.title.text = metadata['xesam:title'] || 'Sin título';
         this.artist.text = (metadata['xesam:artist'] ?? []).join(', ') || 'Artista desconocido';
-        this.playerLabel.text = state.name.toLowerCase().includes('spotify') ? 'Spotify' :
-            state.name.replace('org.mpris.MediaPlayer2.', '').split('.')[0];
+        this.playerLabel.text = state.name === SPOTY ? 'Spoty' :
+            state.name.toLowerCase().includes('spotify') ? 'Spotify' :
+                state.name.replace('org.mpris.MediaPlayer2.', '').split('.')[0];
+        this.coverButton.accessible_name = `Abrir ${this.playerLabel.text}`;
+        this.titleButton.accessible_name = `${this.title.text}, abrir ${this.playerLabel.text}`;
         this.playButton.accessible_name = this.playing ? 'Pausar' : 'Reproducir';
         this.next.reactive = state.CanGoNext !== false;
         this.previous.reactive = state.CanGoPrevious !== false;

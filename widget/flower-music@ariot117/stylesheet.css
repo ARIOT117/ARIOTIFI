@@ -37,3 +37,9 @@
 .flower-play:hover { background-color: rgba(255,255,255,.06); }
 .flower-play:active { background-color: rgba(255,255,255,.12); }
 .flower-control:focus, .flower-play:focus { box-shadow: inset 0 0 0 2px rgba(255,255,255,.7); }
+.flower-open { padding: 0; }
+.flower-open-cover { border-radius: 16px; }
+.flower-open-cover:focus { box-shadow: 0 0 0 2px rgba(255,255,255,.7); }
+.flower-open-title { border-radius: 6px; }
+.flower-open-title:focus { background-color: rgba(255,255,255,.16); }
+.flower-control:insensitive, .flower-pill-control:insensitive { color: rgba(255,255,255,.25); }

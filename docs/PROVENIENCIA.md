@@ -24,3 +24,7 @@ La instalación y su restauración se verifican con un usuario temporal y comand
 Se añadió la extensión instalada `flower-music@ariot117`, incluidos los cambios locales de `ui/indicator.js` y `ui/paint.js` que estaban pendientes de commit en su directorio original. No se modificaron sus archivos de producción al copiarlos. Los hashes de esta copia están en [widget/sha256.json](../widget/sha256.json).
 
 Las pruebas actuales de rendimiento y sus capturas se documentan en [RENDIMIENTO.md](RENDIMIENTO.md). Usan el recolector y la interfaz real de Pulso; se conservan todas las muestras y la tentativa incompleta. La captura del widget aportada por el usuario se incluye como referencia visual. Los scripts de instalación del widget y las herramientas del benchmark son nuevos y no se cargan con la extensión.
+
+## Actualización del 26 de diciembre de 2026
+
+Flower Music pasa a la versión 2, copiada sin cambios de la extensión instalada; `widget/sha256.json` registra los hashes nuevos. Se añaden en `gnome/` las extensiones Mensajes en el reloj y Súper esfuerzo, con sus pruebas. Los seis archivos de producción de VideoGlass no cambiaron.

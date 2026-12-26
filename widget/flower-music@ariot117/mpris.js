@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+export const SPOTY = 'org.mpris.MediaPlayer2.spoty';
 const PATH = '/org/mpris/MediaPlayer2';
 const PLAYER = 'org.mpris.MediaPlayer2.Player';
 const PROPS = 'org.freedesktop.DBus.Properties';
@@ -101,7 +102,8 @@ export class Mpris {
 
     select() {
         const candidates = [...this.players.values()].filter(s => s.ready);
-        candidates.sort((a, b) => Number(b.name.toLowerCase().includes('spotify')) -
+        candidates.sort((a, b) => Number(b.name === SPOTY) - Number(a.name === SPOTY) ||
+            Number(b.name.toLowerCase().includes('spotify')) -
             Number(a.name.toLowerCase().includes('spotify')) ||
             Number(b.status === 'Playing') - Number(a.status === 'Playing') || a.name.localeCompare(b.name));
         this.active = candidates[0] ?? null;
@@ -144,6 +146,15 @@ export class Mpris {
 
     action(method) {
         if (this.active) this.call(this.active.name, PATH, PLAYER, method);
+    }
+
+    async raise() {
+        const name = this.active?.name;
+        if (!name) return;
+        const root = 'org.mpris.MediaPlayer2';
+        const can = await this.call(name, PATH, PROPS, 'Get',
+            new GLib.Variant('(ss)', [root, 'CanRaise']), '(v)');
+        if (can?.[0]) this.call(name, PATH, root, 'Raise');
     }
 
     seek(seconds) {
