@@ -1,6 +1,19 @@
 # Spoty
 
-Reproductor personal de Spotify para GNOME, hecho en Rust y GTK4. El audio lo pone Soloist, el reproductor oficial de Spotify, que corre como proceso aparte. Necesita cuenta Premium.
+Reproductor de Spotify para GNOME, hecho en Rust y GTK4. La ventana toma el color de la portada, la letra sigue la música y el panel tiene su propio widget. El audio lo pone Soloist, el reproductor oficial de Spotify, que corre como proceso aparte.
+
+![Sala: portada, controles y letra](docs/capturas/sala.png)
+
+![Colección: la repisa de discos](docs/capturas/coleccion.png)
+
+Las capturas son de la demostración (`cargo run -- --demo`), con discos y letras inventados.
+
+## Qué necesitas
+
+- Linux con GNOME y una cuenta de Spotify Premium.
+- Rust con `cargo` y los archivos de desarrollo de GTK 4.14 o más nuevo.
+- Una clave de Soloist y una app personal en el panel de desarrolladores de Spotify; abajo se explica dónde va cada una.
+- GNOME 50, solo para el widget del panel.
 
 ## Instalar y quitar
 
@@ -29,6 +42,18 @@ Después, en la app de Spotify de tu teléfono, entra a la lista de dispositivos
 ```
 
 Luego abre Colección y pulsa «Entrar con Spotify». La sesión se guarda en el llavero del sistema.
+
+## Widget del panel
+
+Flower Music pone una píldora en el panel de GNOME con la portada, pausa y siguiente. Al pulsarla abre los controles completos; la portada o el título abren Spoty.
+
+![Flower Music: píldora y controles](docs/capturas/widget.png)
+
+```sh
+widget/install.sh
+```
+
+Cierra sesión y vuelve a entrar para cargarlo. Más detalles en [`widget/README.md`](widget/README.md).
 
 ## Teclas
 
@@ -62,16 +87,15 @@ Metas: menos de 250 MiB de PSS y nada de animación en pausa, minimizada u ocult
 
 | Fecha | Condición | PSS | CPU (de un núcleo) |
 | --- | --- | --- | --- |
-| 2026-12-26 | Sonando, demostración sin Soloist, compositor sin pantalla (mediana de 6) | 126 MiB | 5.2 % (de 4.5 a 8.6) |
-| 2026-12-26 | En pausa, mismas condiciones | 126 MiB | de 0.2 a 0.5 % |
-| 2026-12-25 | Soloist en reposo, con sesión | 26.1 MiB | sin medir |
-| 2026-12-25 | Sonando, sesión real, antes de afinar la onda | sin dato | 5.2 % (solo Spoty) |
-| pendiente | Con música, con Soloist, versión actual | | |
+| 2026-12-26 | Sonando, sesión real, antes de los últimos ajustes | 217.6 MiB | 9.3 % |
+| 2026-12-27 | En pausa, sesión real, 30 segundos | 140.2 MiB | 0.5 % |
+| pendiente | Sonando, versión actual | | |
 | pendiente | Minimizada | | |
 
 ## Licencias y avisos
 
-- Proyecto personal, sin publicar. No está afiliado a Spotify. Spotify y su logotipo son marcas de Spotify AB.
+- Código bajo [licencia MIT](LICENSE), de Diego Esparza (ARIOT117).
+- Proyecto personal, sin afiliación con Spotify. Spotify y su logotipo son marcas de Spotify AB.
 - Soloist es de Spotify, tiene sus propios términos y no se redistribuye: se descarga del sitio oficial.
 - Letras: [LRCLIB](https://lrclib.net).
 - Avisos de terceros en [`NOTICE.md`](NOTICE.md). Las bibliotecas de Rust conservan sus licencias (ver `Cargo.lock`).

@@ -1,4 +1,4 @@
-// Contraste y acento portados de ARIOTIFI/src/core/color.ts.
+// Contraste y acento.
 
 fn rgb(hex: &str) -> Option<[f64; 3]> {
     let h = hex.strip_prefix('#').unwrap_or(hex);
