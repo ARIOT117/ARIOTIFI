@@ -89,8 +89,8 @@ Metas: menos de 250 MiB de PSS y nada de animación en pausa, minimizada u ocult
 | --- | --- | --- | --- |
 | 2026-12-26 | Sonando, sesión real, antes de los últimos ajustes | 217.6 MiB | 9.3 % |
 | 2026-12-27 | En pausa, sesión real, 30 segundos | 140.2 MiB | 0.5 % |
-| pendiente | Sonando, versión actual | | |
-| pendiente | Minimizada | | |
+| 2026-12-27 | Sonando, sesión real, letra encendida | 142.4 MiB | 6.7 % |
+| 2026-12-27 | Sonando y minimizada, sesión real | 150.9 MiB | 1.3 % |
 
 ## Licencias y avisos
 
