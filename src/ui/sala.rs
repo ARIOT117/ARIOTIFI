@@ -85,6 +85,8 @@ struct Inner {
     letra: Letra,
     lyrics_button: gtk::Button,
     lyrics_on: Cell<bool>,
+    /// La canción en la que se acaba de encender la letra, a falta de respuesta.
+    announce: RefCell<Option<String>>,
     track: RefCell<Option<Track>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     command: RefCell<Option<Rc<dyn Fn(Command)>>>,
@@ -459,6 +461,7 @@ impl Sala {
             lyrics_button,
             // Empieza oculta.
             lyrics_on: Cell::new(settings::read(&settings::path(), "lyrics").and_then(|v| v.as_bool()) == Some(true)),
+            announce: RefCell::default(),
             track: RefCell::new(None),
             window: glib::WeakRef::new(),
             command: RefCell::new(None),
@@ -745,10 +748,16 @@ impl Sala {
         ui.next.set_sensitive(!resting);
         let had_track = ui.track.replace(track.cloned()).is_some();
         ui.stage.set_visible(track.is_some());
+        let empty = (ui.letra.empty(), ui.letra.known_empty());
         if let Some(t) = track {
             ui.letra.load(t, ui.lyrics_on.get());
         }
-        if had_track != track.is_some() {
+        // La demostración contesta dentro de `load`, sin avisar.
+        let answered = empty != (ui.letra.empty(), ui.letra.known_empty());
+        if answered {
+            self.paint_modes();
+        }
+        if had_track != track.is_some() || answered {
             self.relayout();
         }
         ui.details.set_visible(track.is_some());
@@ -801,18 +810,47 @@ impl Sala {
         if let Err(error) = settings::write(&settings::path(), "lyrics", on.into()) {
             eprintln!("No se pudo guardar la preferencia: {error}");
         }
+        ui.announce.take();
         if let Some(t) = ui.track.borrow().as_ref() {
             ui.letra.load(t, on);
+            if on {
+                match ui.letra.known_empty() {
+                    Some(why) => self.notify(why),
+                    None => drop(ui.announce.replace(Some(t.uri.clone()))),
+                }
+            }
         }
         self.paint_modes();
         self.relayout();
         self.follow();
     }
 
+    /// Llegó la letra, o que no la hay: el panel se abre o se hace a un lado.
+    fn lyrics_answered(&self) {
+        let ui = &self.0;
+        let asked = ui.announce.take();
+        let current = ui.track.borrow().as_ref().map(|t| t.uri.clone());
+        if let Some(why) = ui.letra.known_empty()
+            && ui.lyrics_on.get()
+            && asked.is_some()
+            && asked == current
+        {
+            self.notify(why);
+        }
+        self.paint_modes();
+        self.relayout();
+        self.follow();
+    }
+
+    fn shows_lyrics(&self) -> bool {
+        let ui = &self.0;
+        shows_panel(ui.lyrics_on.get(), ui.track.borrow().is_some(), ui.letra.empty())
+    }
+
     /// Oculta, en pausa o sin ventana a la vista, la letra no deja temporizadores.
     fn follow(&self) {
         let ui = &self.0;
-        let live = ui.lyrics_on.get() && ui.playing.get() && self.visible();
+        let live = self.shows_lyrics() && ui.playing.get() && self.visible();
         ui.letra.follow(self.position_ms(), live);
     }
 
@@ -840,11 +878,15 @@ impl Sala {
         };
         let svg = if repeat == Repeat::One { REPEAT_ONE } else { REPEAT };
         let lyrics_on = ui.lyrics_on.get();
-        let lyrics_name = if lyrics_on { "Ocultar letra" } else { "Mostrar letra" };
+        let lyrics_name = match ui.letra.known_empty() {
+            _ if !lyrics_on => "Mostrar letra".to_string(),
+            Some(why) => format!("Ocultar letra. {why}"),
+            None => "Ocultar letra".to_string(),
+        };
         for (button, svg, on, name) in [
             (&ui.shuffle, SHUFFLE, ui.shuffle_on.get(), "Aleatorio"),
             (&ui.repeat, svg, repeat != Repeat::Off, repeat_name),
-            (&ui.lyrics_button, LYRICS, lyrics_on, lyrics_name),
+            (&ui.lyrics_button, LYRICS, lyrics_on, lyrics_name.as_str()),
         ] {
             let face = button.child();
             if let Some(image) = face.as_ref().and_then(|f| f.first_child()).and_downcast::<gtk::Image>() {
@@ -1019,6 +1061,12 @@ impl Sala {
     }
 
     fn connect_input(&self, previous: &gtk::Button, next: &gtk::Button) {
+        let weak = Rc::downgrade(&self.0);
+        self.0.letra.connect_answered(move || {
+            if let Some(ui) = weak.upgrade() {
+                Sala(ui).lyrics_answered();
+            }
+        });
         let weak = Rc::downgrade(&self.0);
         self.0.lyrics_button.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
@@ -1251,7 +1299,7 @@ impl Sala {
     /// La portada crece o se encoge con la ventana; todo lo demás va debajo.
     fn layout(&self, width: i32, height: i32) {
         let ui = &self.0;
-        let lyrics_on = ui.lyrics_on.get() && ui.track.borrow().is_some();
+        let lyrics_on = self.shows_lyrics();
         let narrow = width < WIDE;
         let split = lyrics_on && !narrow;
         let left = if split { (width / 2).max(LEFT) } else { width };
@@ -1324,6 +1372,11 @@ impl Sala {
     }
 }
 
+/// Encendida y con canción, el panel solo se quita si no hay nada que leer.
+fn shows_panel(on: bool, track: bool, empty: Option<&str>) -> bool {
+    on && track && empty.is_none()
+}
+
 /// Lo que no sirve mientras se ve lo último que sonó.
 fn needs_a_player(command: Command) -> bool {
     matches!(command, Command::Next | Command::Previous | Command::Seek(_))
@@ -1332,6 +1385,15 @@ fn needs_a_player(command: Command) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{just_ended, played, spotify_url};
+
+    #[test]
+    fn the_panel_needs_lyrics_on_a_song_and_something_to_read() {
+        use super::shows_panel;
+        assert!(shows_panel(true, true, None));
+        assert!(!shows_panel(true, true, Some("Es instrumental")));
+        assert!(!shows_panel(false, true, None));
+        assert!(!shows_panel(true, false, None));
+    }
 
     #[test]
     fn resting_only_the_flower_and_the_modes_work() {

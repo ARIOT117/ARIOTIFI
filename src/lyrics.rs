@@ -13,8 +13,10 @@ const MAX_BYTES: u64 = 1 << 20;
 /// Una búsqueda trae hasta 20 letras juntas.
 const MAX_REPLY: u64 = 4 << 20;
 const MISSING_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-// "No encontrada" tras las tres búsquedas; los `{}` de antes (solo con disco) se vuelven a buscar.
-const NOT_FOUND: &str = r#"{"missing":3}"#;
+// "No encontrada" tras todas las búsquedas; las de reglas anteriores se vuelven a buscar.
+const NOT_FOUND: &str = r#"{"missing":4}"#;
+/// Marca de los textos sin tiempos que ya pasaron por la búsqueda.
+const SEARCHED: u64 = 4;
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -132,13 +134,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     done
 }
 
-/// Se guarda la respuesta que trae letra; "no encontrada" caduca.
-fn cached(file: &Path) -> Option<Lyrics> {
+/// Lo guardado y si todavía vale: "no encontrada" caduca y un texto sin la marca se vuelve a buscar.
+fn cached(file: &Path) -> Option<(Lyrics, bool)> {
     let handle = std::fs::File::open(file).ok()?;
     let age = handle.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
     let mut body = String::new();
     handle.take(MAX_BYTES).read_to_string(&mut body).ok()?;
-    parse(&body).filter(|l| *l != Lyrics::Missing || (body == NOT_FOUND && age.is_some_and(|a| a < MISSING_TTL)))
+    let lyrics = parse(&body)?;
+    let valid = match lyrics {
+        Lyrics::Missing => body == NOT_FOUND && age.is_some_and(|a| a < MISSING_TTL),
+        Lyrics::Plain(_) => serde_json::from_str::<Value>(&body).is_ok_and(|v| v["searched"] == SEARCHED),
+        _ => true,
+    };
+    Some((lyrics, valid))
 }
 
 pub fn fetch(track: &Track) -> Result<Lyrics, LyricsError> {
@@ -151,9 +159,34 @@ fn fetch_from(base: &str, cache: &Path, track: &Track) -> Result<Lyrics, LyricsE
         return Ok(Lyrics::Missing);
     }
     let file = cache.join(key(track)).with_extension("json");
-    if let Some(lyrics) = cached(&file) {
-        return Ok(lyrics);
+    // Un texto de antes se conserva por si ahora no se puede buscar o ya no sale.
+    let old = match cached(&file) {
+        Some((lyrics, true)) => return Ok(lyrics),
+        stale => stale.map(|(lyrics, _)| lyrics).filter(|l| matches!(l, Lyrics::Plain(_))),
+    };
+    let mut found = None;
+    if let Err(error) = look_up(base, track, &mut found) {
+        // Sin guardar, para volver a intentarlo.
+        return found.map(|(_, lyrics)| lyrics).or(old).ok_or(error);
     }
+    let (mut body, lyrics) = match (found, old) {
+        (Some(found), _) => found,
+        (None, Some(Lyrics::Plain(text))) => (json!({ "plainLyrics": text }).to_string(), Lyrics::Plain(text)),
+        _ => (NOT_FOUND.into(), Lyrics::Missing),
+    };
+    if matches!(lyrics, Lyrics::Plain(_))
+        && let Ok(mut value) = serde_json::from_str::<Value>(&body)
+    {
+        value["searched"] = SEARCHED.into();
+        body = value.to_string();
+    }
+    // Si no se puede guardar, la letra igual se muestra.
+    let _ = write_atomic(&file, body.as_bytes());
+    Ok(lyrics)
+}
+
+/// Deja en `found` lo mejor que haya, también si una petición posterior falla.
+fn look_up(base: &str, track: &Track, found: &mut Option<(String, Lyrics)>) -> Result<(), LyricsError> {
     let duration = seconds(track).to_string();
     let mut query = vec![
         ("artist_name", track.artist.as_str()),
@@ -161,19 +194,13 @@ fn fetch_from(base: &str, cache: &Path, track: &Track) -> Result<Lyrics, LyricsE
         ("album_name", track.album.as_str()),
         ("duration", duration.as_str()),
     ];
-    let mut found = get(base, &query)?;
+    *found = get(base, &query)?;
     // LRCLIB exige que el disco coincida: la letra puede estar bajo otro.
     if found.is_none() && !track.album.is_empty() {
         query.remove(2);
-        found = get(base, &query)?;
+        *found = get(base, &query)?;
     }
-    if found.is_none() {
-        found = search(base, track)?;
-    }
-    let (body, lyrics) = found.unwrap_or_else(|| (NOT_FOUND.into(), Lyrics::Missing));
-    // Si no se puede guardar, la letra igual se muestra.
-    let _ = write_atomic(&file, body.as_bytes());
-    Ok(lyrics)
+    search(base, track, found)
 }
 
 /// El cuerpo de la respuesta; `None` si es 404.
@@ -261,9 +288,56 @@ fn same_artist(ours: &str, theirs: &str) -> bool {
     !lead.is_empty() && (lead == plain_name(parts[0]) || (1..=parts.len()).any(|n| plain_name(&parts[..n].concat()) == all))
 }
 
-/// Búsqueda amplia: antes "no encontrada" que la letra de otra canción.
-fn search(base: &str, track: &Track) -> Result<Option<(String, Lyrics)>, LyricsError> {
-    let title = base_title(&track.title);
+/// Además, sin el último " - …" o "(…)", salvo que diga que es otra pieza o que no se canta.
+fn bare_title(title: &str) -> &str {
+    let title = base_title(title);
+    let cut = if title.ends_with([')', ']']) { title.rfind(['(', '[']) } else { title.rfind(" - ") };
+    let another = |s: &str| {
+        let s = s.to_lowercase();
+        s.split(|c: char| !c.is_alphanumeric())
+            .any(|w| ["part", "parte", "pt", "reprise", "instrumental", "karaoke"].contains(&w))
+    };
+    match cut {
+        Some(i) if i > 0 && !another(&title[i..]) => title[..i].trim_end(),
+        _ => title,
+    }
+}
+
+/// Los tiempos son de otra grabación: queda solo el texto, también en la caché.
+fn untimed(result: &Value) -> Option<(String, Lyrics)> {
+    let mut result = result.as_object()?.clone();
+    let synced = result.remove("syncedLyrics");
+    if result.get("plainLyrics").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty()) {
+        let lines = parse_lrc(synced.as_ref().and_then(Value::as_str).unwrap_or_default());
+        let text: Vec<_> = lines.into_iter().map(|l| l.text).collect();
+        result.insert("plainLyrics".into(), text.join("\n").into());
+    }
+    let body = Value::Object(result).to_string();
+    let lyrics = parse(&body)?;
+    matches!(lyrics, Lyrics::Plain(_)).then_some((body, lyrics))
+}
+
+/// Búsqueda amplia: antes "no encontrada" que la letra de otra canción. A un texto ya hallado solo lo
+/// cambia una sincronizada.
+fn search(base: &str, track: &Track, found: &mut Option<(String, Lyrics)>) -> Result<(), LyricsError> {
+    let passes = if bare_title(&track.title) == base_title(&track.title) { 1 } else { 2 };
+    for trim in &[base_title as fn(&str) -> &str, bare_title][..passes] {
+        if matches!(found, Some((_, Lyrics::Synced(_) | Lyrics::Instrumental))) {
+            break;
+        }
+        let new = look(base, track, *trim)?;
+        if found.is_none() || matches!(new, Some((_, Lyrics::Synced(_)))) {
+            *found = new;
+        }
+    }
+    Ok(())
+}
+
+/// Una petición a `/api/search` con el título recortado por `trim`.
+fn look(base: &str, track: &Track, trim: fn(&str) -> &str) -> Result<Option<(String, Lyrics)>, LyricsError> {
+    let title = trim(&track.title);
+    // Sin un sufijo que no conocemos lo que salga puede ser otra versión.
+    let other = title != base_title(&track.title);
     let artist = track.artist.split(", ").next().unwrap_or_default();
     let query = [("track_name", title), ("artist_name", artist)];
     let Some(body) = ask(format!("{base}/api/search"), &query)? else { return Ok(None) };
@@ -271,19 +345,30 @@ fn search(base: &str, track: &Track) -> Result<Option<(String, Lyrics)>, LyricsE
     let wanted = plain_name(title);
     let best = results.iter().filter_map(|result| {
         let text = |name| result.get(name).and_then(Value::as_str).unwrap_or_default();
-        let off = (result.get("duration")?.as_f64()? - track.duration_ms as f64 / 1000.0).abs();
-        let theirs = plain_name(base_title(text("trackName")));
-        if off > 3.0 || wanted.is_empty() || theirs != wanted || !same_artist(&track.artist, text("artistName")) {
+        let theirs = plain_name(trim(text("trackName")));
+        let duration = result.get("duration")?.as_f64()?;
+        if wanted.is_empty() || theirs != wanted || !same_artist(&track.artist, text("artistName")) {
             return None;
         }
+        let known = track.duration_ms > 0;
+        let off = if known { (duration - track.duration_ms as f64 / 1000.0).abs() } else { 0.0 };
+        let close = known && off <= 3.0;
         let body = result.to_string();
         let lyrics = parse(&body)?;
-        let rank = match lyrics {
-            Lyrics::Synced(_) => 0,
-            Lyrics::Plain(_) => 1,
-            Lyrics::Instrumental => 2,
-            Lyrics::Missing => return None,
+        let rank = match &lyrics {
+            Lyrics::Synced(_) if close => 0,
+            Lyrics::Synced(lines)
+                if known && !other && off <= 20.0 && lines.last().is_some_and(|l| l.at_ms <= track.duration_ms) =>
+            {
+                1
+            }
+            Lyrics::Plain(_) if close => 2,
+            Lyrics::Instrumental if close => 3,
+            // Otra duración no prueba que esta grabación no tenga letra.
+            Lyrics::Instrumental | Lyrics::Missing => return None,
+            _ => 4,
         };
+        let (body, lyrics) = if rank == 4 { untimed(result)? } else { (body, lyrics) };
         Some(((rank, (off * 1000.0) as u64), body, lyrics))
     });
     Ok(best.min_by_key(|b| b.0).map(|(_, body, lyrics)| (body, lyrics)))
@@ -424,12 +509,13 @@ pub mod tests {
     #[test]
     fn another_album_is_found_without_it() {
         let dir = temp_dir("album");
-        let (base, seen) = replies(vec![ok(r#"{"plainLyrics":null}"#), ok(r#"{"plainLyrics":"uno"}"#)]);
+        let (base, seen) = replies(vec![ok(r#"{"plainLyrics":null}"#), ok(r#"{"plainLyrics":"uno"}"#), ok("[]")]);
         let song = track("a");
         assert_eq!(fetch_from(&base, &dir, &song).unwrap(), Lyrics::Plain("uno".into()));
         assert_eq!(fetch_from(&base, &dir, &song).unwrap(), Lyrics::Plain("uno".into()));
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].starts_with("GET /api/search?"), "{seen:?}");
         assert!(seen[0].contains("album_name=") && !seen[1].contains("album_name="), "{seen:?}");
     }
 
@@ -454,6 +540,156 @@ pub mod tests {
         assert!(seen[2].starts_with("GET /api/search?track_name=Canci%C3%B3n&artist_name=Ana "), "{}", seen[2]);
     }
 
+    fn result(duration: f64, synced: &str, plain: &str) -> Value {
+        json!({"trackName": "Moon Ride", "artistName": "Los Retros", "duration": duration, "syncedLyrics": synced, "plainLyrics": plain})
+    }
+
+    fn moon_ride() -> Track {
+        let mut song = track("Moon Ride");
+        (song.artist, song.album, song.duration_ms) = ("Los Retros".into(), "Looking Back EP".into(), 280_000);
+        song
+    }
+
+    /// Lo que sale de una búsqueda con esos resultados, igual al releerlo de la caché.
+    fn found(name: &str, song: &Track, results: Value) -> Lyrics {
+        let (base, seen) = replies(vec![not_found(), not_found(), ok(&results.to_string())]);
+        let dir = temp_dir(name);
+        let lyrics = fetch_from(&base, &dir, song).unwrap();
+        assert_eq!(fetch_from(&base, &dir, song).unwrap(), lyrics);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        lyrics
+    }
+
+    fn synced(at_ms: u64, text: &str) -> Lyrics {
+        Lyrics::Synced(vec![Line { at_ms, text: text.into() }])
+    }
+
+    #[test]
+    fn a_close_enough_duration_keeps_the_times() {
+        let results = json!([
+            result(3355.0, "[02:35]basura", "basura"),
+            result(280.0, "", "texto"),
+            result(296.0, "[02:39]lejos", ""),
+            result(295.0, "[02:32]cerca", ""),
+        ]);
+        // Sincronizada a 15 s gana al texto de la misma duración.
+        assert_eq!(found("moon", &moon_ride(), results), synced(152_000, "cerca"));
+    }
+
+    #[test]
+    fn another_recording_gives_only_the_text() {
+        let text = |t: &str| Lyrics::Plain(t.into());
+        let far = json!([result(3435.0, "[00:01]tres", ""), result(3355.0, "[00:01]uno\n[00:02]dos", "")]);
+        assert_eq!(found("far", &moon_ride(), far), text("uno\ndos"));
+        let late = json!([result(295.0, "[04:41]fuera", "con texto")]);
+        assert_eq!(found("late", &moon_ride(), late), text("con texto"));
+        let mut unknown = moon_ride();
+        unknown.duration_ms = 0;
+        assert_eq!(found("unknown", &unknown, json!([result(1.0, "[00:01]uno", "")])), text("uno"));
+    }
+
+    #[test]
+    fn instrumental_of_another_duration_and_other_songs_do_not_count() {
+        let mut instrumental = result(290.0, "", "");
+        instrumental["instrumental"] = true.into();
+        let mut title = result(280.0, "[00:01]no", "");
+        title["trackName"] = "Moon Drive".into();
+        let mut artist = result(295.0, "[00:01]no", "");
+        artist["artistName"] = "Otros".into();
+        assert_eq!(found("rejected", &moon_ride(), json!([instrumental, title, artist])), Lyrics::Missing);
+    }
+
+    #[test]
+    fn an_unknown_suffix_gets_one_more_search_as_text() {
+        let results = json!([result(295.0, "[02:32]otra versión", "")]);
+        let (base, seen) = replies(vec![not_found(), not_found(), ok("[]"), ok(&results.to_string())]);
+        let mut song = moon_ride();
+        song.title = "Moon Ride - En Vivo".into();
+        assert_eq!(fetch_from(&base, &temp_dir("suffix"), &song).unwrap(), Lyrics::Plain("otra versión".into()));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[3].starts_with("GET /api/search?track_name=Moon%20Ride&"), "{}", seen[3]);
+        drop(seen);
+        // Con la misma duración sí se respetan los tiempos, y el sufijo del resultado tampoco cuenta.
+        let mut near = result(281.0, "[00:01]igual", "");
+        near["trackName"] = "Moon Ride (Demo)".into();
+        let (base, _) = replies(vec![not_found(), not_found(), ok("[]"), ok(&json!([near]).to_string())]);
+        song.title = "Moon Ride (Acústico)".into();
+        assert_eq!(fetch_from(&base, &temp_dir("near"), &song).unwrap(), synced(1000, "igual"));
+        // Sin sufijo no hay cuarta petición.
+        assert_eq!(found("no-suffix", &moon_ride(), json!([])), Lyrics::Missing);
+    }
+
+    #[test]
+    fn plain_from_get_still_looks_for_the_timed_one() {
+        let exact = ok(r#"{"plainLyrics":"exacta"}"#);
+        let timed = json!([result(280.0, "", "otra"), result(295.0, "[02:32]cerca", "")]);
+        let (base, seen) = replies(vec![exact.clone(), ok(&timed.to_string())]);
+        assert_eq!(fetch_from(&base, &temp_dir("timed"), &moon_ride()).unwrap(), synced(152_000, "cerca"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Sin sincronizada gana el texto exacto, y queda guardado.
+        let other = json!([result(280.0, "", "otra")]);
+        let (base, seen) = replies(vec![exact, ok(&other.to_string())]);
+        let dir = temp_dir("exact");
+        for _ in 0..2 {
+            assert_eq!(fetch_from(&base, &dir, &moon_ride()).unwrap(), Lyrics::Plain("exacta".into()));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn plain_is_shown_but_not_saved_when_the_search_fails() {
+        let dir = temp_dir("unsaved");
+        for failure in ["429 Too Many Requests", "500 Oops", "200 OK"] {
+            let answers = vec![ok(r#"{"plainLyrics":"uno"}"#), (failure.into(), b"<html>".to_vec())];
+            let (base, _) = replies(answers);
+            assert_eq!(fetch_from(&base, &dir, &moon_ride()).unwrap(), Lyrics::Plain("uno".into()));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn old_plain_text_is_searched_once_more_and_never_lost() {
+        let dir = temp_dir("old");
+        let song = moon_ride();
+        let file = dir.join(key(&song)).with_extension("json");
+        let old = r#"{"plainLyrics":"vieja"}"#;
+        std::fs::write(&file, old).unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let text = Lyrics::Plain("vieja".into());
+        assert_eq!(fetch_from(&format!("http://{closed}"), &dir, &song).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        // Si ya no aparece, se queda la que había y no se vuelve a preguntar.
+        let (base, seen) = replies(vec![not_found()]);
+        for _ in 0..2 {
+            assert_eq!(fetch_from(&base, &dir, &song).unwrap(), text);
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        // Una sincronizada guardada sigue valiendo.
+        std::fs::write(&file, r#"{"syncedLyrics":"[00:01]ya"}"#).unwrap();
+        assert_eq!(fetch_from(&base, &dir, &song).unwrap(), synced(1000, "ya"));
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn text_with_an_unknown_suffix_only_gives_way_to_timed() {
+        let first = json!([{"trackName": "Moon Ride - En Vivo", "artistName": "Los Retros", "duration": 280.0, "plainLyrics": "en vivo"}]);
+        let mut song = moon_ride();
+        song.title = "Moon Ride - En Vivo".into();
+        for (name, second, wanted) in [
+            ("to-timed", json!([result(280.0, "[00:01]ya", "")]), synced(1000, "ya")),
+            ("to-text", json!([result(280.0, "", "estudio")]), Lyrics::Plain("en vivo".into())),
+        ] {
+            let (base, seen) = replies(vec![not_found(), not_found(), ok(&first.to_string()), ok(&second.to_string())]);
+            assert_eq!(fetch_from(&base, &temp_dir(name), &song).unwrap(), wanted);
+            assert_eq!(seen.lock().unwrap().len(), 4);
+        }
+        let (base, _) = replies(vec![not_found(), not_found(), ok(&first.to_string()), ("429 Too Many Requests".into(), Vec::new())]);
+        let dir = temp_dir("to-429");
+        assert_eq!(fetch_from(&base, &dir, &song).unwrap(), Lyrics::Plain("en vivo".into()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
     #[test]
     fn titles_and_artists() {
         assert_eq!(base_title("Hotel California - 2013 Remaster"), "Hotel California");
@@ -463,6 +699,10 @@ pub mod tests {
         assert_eq!(base_title("Y (Live) [feat. Z]"), "Y");
         for whole in ["Blue - Live Forever", "Song - Featherweight", "A - Live and Let Die"] {
             assert_eq!(base_title(whole), whole);
+        }
+        assert_eq!(bare_title("Moon Ride - En Vivo"), "Moon Ride");
+        for whole in ["Moon Ride (Part 2)", "Moon Ride, Pt. 2 - Reprise", "Moon Ride - Karaoke Version", "Moon Ride [Instrumental]"] {
+            assert_eq!(bare_title(whole), whole);
         }
         assert!(same_artist("Tyler, The Creator", "Tyler, The Creator"));
         assert!(same_artist("Lady Gaga, Beyoncé", "Lady Gaga feat. Beyoncé"));
@@ -489,6 +729,10 @@ pub mod tests {
             ("Hotel California - 2013 Remaster", "Eagles", "Otro Disco", 391_000),
             ("It's Been A Long Time (07-24-45)", "Harry James", "Complete Jazz Series 1945 - 1946", 199_691),
             ("One Thing - Piano Version", "Wrigo", "", 63_000),
+            ("Moon Ride", "Los Retros", "Looking Back EP", 280_000),
+            ("You Should Be Dancing", "Bee Gees", "Children Of The World", 258_000),
+            ("La leyenda del hada y el mago", "Rata Blanca", "Magos, espadas y rosas", 320_000),
+            ("Tonta", "Grupo Mojado", "En Vivo... Con el Tiempo a Mi Favor", 182_000),
         ] {
             let mut song = track(title);
             (song.artist, song.album, song.duration_ms) = (artist.into(), album.into(), duration_ms);

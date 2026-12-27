@@ -4,7 +4,7 @@ use super::{Track, demo_lyrics};
 use crate::lyrics::{self, Line, Lyrics, LyricsError};
 use gtk::prelude::*;
 use gtk::{accessible, gdk, gio, glib};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,18 +18,38 @@ const EDGE: f32 = 0.16;
 struct Wanted {
     key: Option<String>,
     shown: bool,
+    /// La canción de `key` ya tiene respuesta.
+    answered: bool,
+    /// Por qué no hay letra que enseñar; mientras busca se queda como estaba.
+    empty: Option<&'static str>,
 }
 
 impl Wanted {
     /// La llave que hay que pedir, si hay algo que pedir. Oculta no se pide nada.
     fn ask(&mut self, shown: bool, track: &Track) -> Option<String> {
+        let opening = shown && !self.shown;
         self.shown = shown;
         let key = lyrics::key(track);
+        // Al encender sin respuesta de esta canción, el panel abre con "Buscando…".
+        if opening && !(self.answered && self.accepts(&key)) {
+            self.empty = None;
+        }
         if !shown || self.accepts(&key) {
             return None;
         }
         self.key = Some(key.clone());
+        self.answered = false;
         Some(key)
+    }
+
+    fn answer(&mut self, empty: Option<&'static str>) {
+        self.answered = true;
+        self.empty = empty;
+    }
+
+    /// Lo que se sabe de la canción pedida, no lo que quedó de la anterior.
+    fn known(&self) -> Option<&'static str> {
+        self.empty.filter(|_| self.answered)
     }
 
     /// "Reintentar": vuelve a pedir, pero el botón se puede pulsar mientras la letra se está ocultando.
@@ -41,6 +61,11 @@ impl Wanted {
     fn accepts(&self, key: &str) -> bool {
         self.key.as_deref() == Some(key)
     }
+}
+
+/// Sin tiempos, el texto baja parejo con la canción; con duración desconocida no se mueve.
+fn drift(top: f64, position_ms: u64, duration_ms: u64) -> Option<f64> {
+    (duration_ms > 0).then(|| top * (position_ms as f64 / duration_ms as f64).min(1.0))
 }
 
 /// Qué decir cuando el servicio pide esperar; más de una hora no se cuenta en segundos.
@@ -79,6 +104,7 @@ struct Inner {
 
     track: RefCell<Option<Track>>,
     wanted: RefCell<Wanted>,
+    answered: OnceCell<Box<dyn Fn()>>,
 }
 
 fn wrapped(text: &str) -> gtk::Label {
@@ -144,6 +170,7 @@ impl Letra {
             glide: RefCell::new(None),
             track: RefCell::new(None),
             wanted: RefCell::default(),
+            answered: OnceCell::new(),
         }));
         letra.fit(false);
         letra.connect();
@@ -245,6 +272,21 @@ impl Letra {
         }
     }
 
+    /// Avisa cuando llega la respuesta de la red; lo que se resuelve dentro de `load` no avisa.
+    pub fn connect_answered(&self, f: impl Fn() + 'static) {
+        let _ = self.0.answered.set(Box::new(f));
+    }
+
+    /// Por qué el panel no tiene nada que enseñar.
+    pub fn empty(&self) -> Option<&'static str> {
+        self.0.wanted.borrow().empty
+    }
+
+    /// Igual, pero solo si ya es respuesta de la canción actual.
+    pub fn known_empty(&self) -> Option<&'static str> {
+        self.0.wanted.borrow().known()
+    }
+
     /// Pide la letra de `track` si no es la que ya está o viene en camino.
     pub fn load(&self, track: &Track, shown: bool) {
         self.0.track.replace(Some(track.clone()));
@@ -272,11 +314,19 @@ impl Letra {
                 Ok(Err(error)) => letra.fail(error),
                 Err(_) => letra.fail(LyricsError::Other("la búsqueda falló".into())),
             }
+            if let Some(answered) = letra.0.answered.get() {
+                answered();
+            }
         });
     }
 
     pub fn set(&self, found: Lyrics) {
         let ui = &self.0;
+        ui.wanted.borrow_mut().answer(match found {
+            Lyrics::Instrumental => Some("Es instrumental"),
+            Lyrics::Missing => Some("Esta canción no tiene letra"),
+            _ => None,
+        });
         let (texts, lines): (Vec<String>, Vec<Line>) = match found {
             Lyrics::Synced(lines) => {
                 let texts = lines.iter().map(|l| if l.text.is_empty() { "· · ·".into() } else { l.text.clone() });
@@ -308,6 +358,8 @@ impl Letra {
     }
 
     fn fail(&self, error: LyricsError) {
+        // Un error sí se enseña, con "Reintentar".
+        self.0.wanted.borrow_mut().answer(None);
         match error {
             LyricsError::Offline => self.tell("Sin internet. No pude buscar la letra", true),
             LyricsError::Wait(s) => self.tell(&busy(s), true),
@@ -389,9 +441,16 @@ impl Letra {
             return;
         }
         let position = self.position_ms();
-        let next = ui.lines.borrow().get(ui.now.get().map_or(0, |i| i + 1)).map(|line| {
-            Duration::from_millis(line.at_ms.saturating_sub(position).max(1))
-        });
+        let next = if ui.lines.borrow().is_empty() {
+            // Sin tiempos: más o menos un paso por renglón.
+            let duration = self.duration_ms();
+            let rows = ui.labels.borrow().first().map(|l| l.label().lines().count().max(1) as u64);
+            rows.filter(|_| position < duration).map(|rows| Duration::from_millis((duration / rows).max(1000)))
+        } else {
+            ui.lines.borrow().get(ui.now.get().map_or(0, |i| i + 1)).map(|line| {
+                Duration::from_millis(line.at_ms.saturating_sub(position).max(1))
+            })
+        };
         let back = ui.hold.get().map(|until| until.saturating_duration_since(Instant::now()));
         let Some(wait) = next.into_iter().chain(back).min() else {
             return;
@@ -404,6 +463,10 @@ impl Letra {
             }
         });
         ui.timer.replace(Some(id));
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.0.track.borrow().as_ref().map_or(0, |t| t.duration_ms)
     }
 
     fn stop_timer(&self) {
@@ -437,17 +500,24 @@ impl Letra {
 
     fn center(&self, glide: bool) {
         let ui = &self.0;
-        if ui.lines.borrow().is_empty() {
-            return;
-        }
         let label = ui.labels.borrow().get(ui.now.get().unwrap_or(0)).cloned();
-        let Some(bounds) = label.and_then(|l| l.compute_bounds(&ui.rows)) else {
+        let Some(label) = label else {
             return;
         };
         let adjustment = ui.scroll.vadjustment();
-        let middle = f64::from(bounds.y() + bounds.height() / 2.0) + f64::from(ui.rows.margin_top());
         let top = (adjustment.upper() - adjustment.page_size()).max(0.0);
-        let target = (middle - adjustment.page_size() / 2.0).clamp(0.0, top);
+        let target = if ui.lines.borrow().is_empty() {
+            let Some(target) = drift(top, self.position_ms(), self.duration_ms()) else {
+                return;
+            };
+            target
+        } else {
+            let Some(bounds) = label.compute_bounds(&ui.rows) else {
+                return;
+            };
+            let middle = f64::from(bounds.y() + bounds.height() / 2.0) + f64::from(ui.rows.margin_top());
+            (middle - adjustment.page_size() / 2.0).clamp(0.0, top)
+        };
         self.stop_glide();
         let from = adjustment.value();
         if !glide || (target - from).abs() < 1.0 || !ui.scroll.is_mapped() || !ui.root.settings().is_gtk_enable_animations()
@@ -565,6 +635,42 @@ mod tests {
         // Oculta, "Reintentar" tampoco pide.
         assert_eq!(wanted.ask(false, &song("segunda")), None);
         assert_eq!(wanted.retry(&song("segunda")), None);
+    }
+
+    #[test]
+    fn the_empty_panel_stays_while_searching_but_opens_when_turned_on() {
+        let song = |title: &str| Track {
+            uri: "x".into(),
+            title: title.into(),
+            artist: "a".into(),
+            album: "b".into(),
+            cover_url: None,
+            thumb_url: None,
+            duration_ms: 1000,
+        };
+        let mut wanted = Wanted::default();
+        wanted.ask(true, &song("sin"));
+        wanted.answer(Some("no"));
+        assert_eq!((wanted.empty, wanted.known()), (Some("no"), Some("no")));
+        // La siguiente canción busca sin abrir el panel, y aún no se dice nada de ella.
+        wanted.ask(true, &song("otra"));
+        assert_eq!((wanted.empty, wanted.known()), (Some("no"), None));
+        wanted.ask(false, &song("otra"));
+        wanted.ask(true, &song("otra"));
+        assert_eq!(wanted.empty, None);
+        // Apagar y encender en la misma canción recuerda que no tiene.
+        wanted.answer(Some("no"));
+        wanted.ask(false, &song("otra"));
+        wanted.ask(true, &song("otra"));
+        assert_eq!(wanted.known(), Some("no"));
+    }
+
+    #[test]
+    fn untimed_text_moves_with_the_song() {
+        assert_eq!(drift(800.0, 0, 200_000), Some(0.0));
+        assert_eq!(drift(800.0, 50_000, 200_000), Some(200.0));
+        assert_eq!(drift(800.0, 999_000, 200_000), Some(800.0));
+        assert_eq!(drift(800.0, 50_000, 0), None);
     }
 
     #[test]
