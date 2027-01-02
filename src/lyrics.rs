@@ -16,7 +16,9 @@ const MISSING_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 // "No encontrada" tras todas las búsquedas; las de reglas anteriores se vuelven a buscar.
 const NOT_FOUND: &str = r#"{"missing":4}"#;
 /// Marca de los textos sin tiempos que ya pasaron por la búsqueda.
-const SEARCHED: u64 = 4;
+const SEARCHED: u64 = 5;
+/// Margen tras el final de la canción para aceptar la última línea cantada de otra duración.
+const TAIL_MS: u64 = 2000;
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -358,7 +360,10 @@ fn look(base: &str, track: &Track, trim: fn(&str) -> &str) -> Result<Option<(Str
         let rank = match &lyrics {
             Lyrics::Synced(_) if close => 0,
             Lyrics::Synced(lines)
-                if known && !other && off <= 20.0 && lines.last().is_some_and(|l| l.at_ms <= track.duration_ms) =>
+                if known
+                    && !other
+                    && off <= 20.0
+                    && lines.iter().rfind(|l| !l.text.is_empty()).is_some_and(|l| l.at_ms <= track.duration_ms.saturating_add(TAIL_MS)) =>
             {
                 1
             }
@@ -581,11 +586,39 @@ pub mod tests {
         let text = |t: &str| Lyrics::Plain(t.into());
         let far = json!([result(3435.0, "[00:01]tres", ""), result(3355.0, "[00:01]uno\n[00:02]dos", "")]);
         assert_eq!(found("far", &moon_ride(), far), text("uno\ndos"));
-        let late = json!([result(295.0, "[04:41]fuera", "con texto")]);
+        let late = json!([result(295.0, "[04:43]fuera", "con texto")]);
         assert_eq!(found("late", &moon_ride(), late), text("con texto"));
         let mut unknown = moon_ride();
         unknown.duration_ms = 0;
         assert_eq!(found("unknown", &unknown, json!([result(1.0, "[00:01]uno", "")])), text("uno"));
+    }
+
+    #[test]
+    fn trailing_empty_timestamp_does_not_discard_synced_lyrics() {
+        let song = track("Canción");
+        let empty_tail = json!([{
+            "trackName": "Canción",
+            "artistName": "Ana y Luz",
+            "duration": 240.0,
+            "syncedLyrics": "[00:01.00]hola\n[03:50.00]fin\n[03:59.00]"
+        }]);
+        let (base, _) = replies(vec![not_found(), not_found(), ok(&empty_tail.to_string())]);
+        assert_eq!(
+            fetch_from(&base, &temp_dir("tail-empty"), &song).unwrap(),
+            Lyrics::Synced(vec![
+                Line { at_ms: 1000, text: "hola".into() },
+                Line { at_ms: 230_000, text: "fin".into() },
+                Line { at_ms: 239_000, text: String::new() },
+            ])
+        );
+        let text_tail = json!([{
+            "trackName": "Canción",
+            "artistName": "Ana y Luz",
+            "duration": 240.0,
+            "syncedLyrics": "[00:01.00]hola\n[03:50.00]fin\n[03:59.00]fin"
+        }]);
+        let (base, _) = replies(vec![not_found(), not_found(), ok(&text_tail.to_string())]);
+        assert_eq!(fetch_from(&base, &temp_dir("tail-text"), &song).unwrap(), Lyrics::Plain("hola\nfin\nfin".into()));
     }
 
     #[test]
@@ -733,6 +766,9 @@ pub mod tests {
             ("You Should Be Dancing", "Bee Gees", "Children Of The World", 258_000),
             ("La leyenda del hada y el mago", "Rata Blanca", "Magos, espadas y rosas", 320_000),
             ("Tonta", "Grupo Mojado", "En Vivo... Con el Tiempo a Mi Favor", 182_000),
+            ("PERSONALIDAD", "AlecchiMan", "PERSONALIDAD", 229_000),
+            ("Evil Eye", "Franz Ferdinand", "Right Thoughts, Right Words, Right Action", 157_000),
+            ("Trébol", "Nasa Histoires", "FLORA", 205_000),
         ] {
             let mut song = track(title);
             (song.artist, song.album, song.duration_ms) = (artist.into(), album.into(), duration_ms);

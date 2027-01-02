@@ -94,8 +94,12 @@ pub fn accessible_accent(hex: &str, surface: &str) -> Option<String> {
     None
 }
 
-/// Color que manda en una imagen RGBA: el tono (en sextos) con más píxeles saturados.
-pub fn dominant(rgba: &[u8]) -> String {
+/// Peso mínimo del segundo tono, respecto al primero, para que cuente.
+const SECOND: f64 = 0.12;
+
+/// Color que manda en una imagen RGBA, el tono (en sextos) con más píxeles saturados, y el que le
+/// sigue si de verdad se nota.
+pub fn dominant(rgba: &[u8]) -> (String, Option<String>) {
     let mut tones = [[0.0; 4]; 6];
     // Se muestrea uno de cada 37 píxeles; de sobra para un promedio.
     for p in rgba.chunks_exact(4).step_by(37) {
@@ -108,8 +112,9 @@ pub fn dominant(rgba: &[u8]) -> String {
         }
         tone[3] += weight;
     }
-    let [r, g, b, total] = tones.into_iter().max_by(|a, b| a[3].total_cmp(&b[3])).unwrap_or_default();
-    to_hex([r, g, b].map(|v| v / f64::max(total, f64::EPSILON)))
+    tones.sort_by(|a, b| b[3].total_cmp(&a[3]));
+    let hex = |[r, g, b, total]: [f64; 4]| to_hex([r, g, b].map(|v| v / f64::max(total, f64::EPSILON)));
+    (hex(tones[0]), (tones[1][3] >= tones[0][3] * SECOND).then(|| hex(tones[1])))
 }
 
 /// El mismo tono, claro y saturado, para que el acento se note. `None` en grises.
@@ -139,6 +144,25 @@ pub fn room(hex: &str) -> (String, String) {
     (to_hex(from_hsl(h, s, l)), to_hex(from_hsl(h, s, l * 0.36)))
 }
 
+/// La luz detrás de la portada, en el tono más claro que aún deja leer el texto encima. Sale del
+/// segundo color si es un color de verdad; si no, del que manda, y una portada gris da luz gris.
+pub fn halo(dominant: &str, second: Option<&str>) -> String {
+    let vivid = |hex: &str, least: f64| {
+        rgb(hex).filter(|&c| !near_black_or_white(c)).map(to_hsl).filter(|t| t.1 >= least)
+    };
+    let tone = second.and_then(|hex| vivid(hex, 0.25)).or_else(|| vivid(dominant, 0.15));
+    let (h, s) = match tone {
+        // Un amarillo oscuro se ve verde sucio; como ámbar sigue pareciendo luz.
+        Some((h, s, _)) => (if (38.0..75.0).contains(&h) { 38.0 } else { h }, s.clamp(0.6, 0.85)),
+        None => (0.0, 0.0),
+    };
+    let mut l = 0.5;
+    while l > 0.02 && !readable(from_hsl(h, s, l).map(f64::round)) {
+        l -= 0.005;
+    }
+    to_hex(from_hsl(h, s, l))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,7 +187,29 @@ mod tests {
     fn dominant_takes_the_strongest_tone() {
         let blue = [0, 0, 200, 255].repeat(37 * 6);
         let red = [200, 0, 0, 255].repeat(37 * 3);
-        assert_eq!(dominant(&[red, blue].concat()), "#0000c8");
+        assert_eq!(dominant(&[red, blue.clone()].concat()), ("#0000c8".into(), Some("#c80000".into())));
+        // Un detalle de otro color no cuenta.
+        let speck = [200, 0, 0, 255].repeat(37);
+        assert_eq!(dominant(&[blue.repeat(2), speck].concat()), ("#0000c8".into(), None));
+    }
+
+    #[test]
+    fn halo_is_readable_and_never_invents_a_color() {
+        for cover in ["#e8802a", "#2050c0", "#f2d21b", "#30c060", "#ffffff", "#000000", "no-hex"] {
+            assert!(readable(rgb(&halo(cover, None)).unwrap()), "{cover}");
+        }
+        let hue = |hex: &str| to_hsl(rgb(hex).unwrap()).0;
+        assert!((hue(&halo("#2050c0", Some("#e8802a"))) - hue("#e8802a")).abs() < 3.0);
+        // Un segundo tono apagado o casi negro no cuenta.
+        for dull in ["#70757a", "#050a10"] {
+            assert!((hue(&halo("#2050c0", Some(dull))) - hue("#2050c0")).abs() < 3.0, "{dull}");
+        }
+        assert!((hue(&halo("#f2d21b", None)) - 38.0).abs() < 3.0);
+        // "Back in Black": casi negra con un dejo azul.
+        for grey in ["#808080", "#0d1113"] {
+            let [r, g, b] = rgb(&halo(grey, None)).unwrap();
+            assert!(r == g && g == b, "{grey}");
+        }
     }
 
     #[test]

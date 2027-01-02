@@ -1,6 +1,6 @@
 # Flower Music
 
-Widget de música para el panel de GNOME 50: una píldora con portada, pausa y siguiente, y un desplegable con artista, progreso y controles.
+Widget de música para el panel de GNOME 50 o 51: una píldora con portada, pausa y siguiente, y un desplegable con artista, progreso y controles.
 
 Funciona con cualquier reproductor que use MPRIS. Si hay varios abiertos, prefiere Spoty, después Spotify y luego el que esté sonando.
 

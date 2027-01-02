@@ -1,10 +1,11 @@
 use super::letra::Letra;
+use super::lienzo::{Lienzo, around};
 use super::portadas::shrink;
 use super::{Command, Repeat, Track, demo_cover};
 use crate::player::{Volume, clamp_position};
 use crate::{color, covers, paint, settings};
 use gtk::prelude::*;
-use gtk::{accessible, gdk, gio, glib};
+use gtk::{accessible, gdk, gio, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::f64::consts::TAU;
@@ -12,7 +13,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const FALLBACK: &str = "#BF94CC";
-const FADE: f64 = 0.35;
+const FADE: f64 = 0.7;
+/// Radio de la luz respecto al lado de la portada.
+const REACH: f32 = 1.1;
+/// Luz que queda en pausa; el resto se enciende al sonar.
+const EMBER: f64 = 0.45;
+const ECHO_TIME: f64 = 0.55;
 /// Desde este ancho la letra va a la derecha; antes, toma el lugar de la portada.
 const WIDE: i32 = 900;
 /// Ancho mínimo de la columna izquierda: la fila de controles con sus márgenes.
@@ -27,15 +33,38 @@ const REPEAT: &str = include_str!("../../assets/icons/media-playlist-repeat-symb
 const REPEAT_ONE: &str = include_str!("../../assets/icons/media-playlist-repeat-song-symbolic.svg");
 const LYRICS: &str = include_str!("../../assets/icons/spoty-lyrics-symbolic.svg");
 
-/// Fondo de arriba y de abajo.
-type Room = [paint::Rgb; 2];
+/// El color del cuarto.
+#[derive(Clone, Copy)]
+struct Room {
+    /// Fondo de arriba, de abajo y la luz detrás de la portada.
+    colors: [paint::Rgb; 3],
+    /// Cuánta luz hay, de 0 a 1: nada sin portada ni fuera de la Sala.
+    light: f64,
+}
+
+impl Room {
+    fn mix(self, to: Room, t: f64) -> Room {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let colors = std::array::from_fn(|i| {
+            let (a, b) = (self.colors[i], to.colors[i]);
+            (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+        });
+        Room { colors, light: mix(self.light, to.light) }
+    }
+}
 
 #[derive(Clone)]
 pub struct Sala(Rc<Inner>);
 
 struct Inner {
     body: gtk::Box,
-    background: gtk::DrawingArea,
+    background: Lienzo,
+    /// Del tamaño de la portada y sin pintar nada: dice dónde va la luz del fondo.
+    place: gtk::DrawingArea,
+    /// Se está viendo otro cuarto.
+    away: Cell<bool>,
+    /// Lo que pide la portada; `fade_to` además cuenta si la Sala está a la vista.
+    room: Cell<Room>,
     covers: gtk::Stack,
     cover: RefCell<covers::Slot>,
     images: [gtk::Image; 2],
@@ -60,7 +89,9 @@ struct Inner {
     elapsed: gtk::Label,
     total: gtk::Label,
     shuffle: gtk::Button,
-    play: gtk::DrawingArea,
+    play: Lienzo,
+    /// Cuándo empezó el eco de la flor.
+    echo: Cell<Option<Instant>>,
     play_button: gtk::Button,
     repeat: gtk::Button,
     empty: gtk::Box,
@@ -181,23 +212,24 @@ fn parse_rgb(hex: &str) -> paint::Rgb {
     (c.red().into(), c.green().into(), c.blue().into())
 }
 
-/// Fondo y acento que corresponden al color dominante de una portada.
-fn palette(dominant: &str) -> (Room, String) {
+/// Fondo, luz y acento que corresponden a los colores de una portada.
+fn palette((dominant, second): &(String, Option<String>)) -> (Room, String) {
     let (top, bottom) = color::room(dominant);
+    let halo = color::halo(dominant, second.as_deref());
     // Se compara contra el tono superior, que es el más claro.
     let accent = color::lively(dominant)
         .and_then(|vivid| color::accessible_accent(&vivid, &top))
         .or_else(|| color::accessible_accent(FALLBACK, &top))
         .unwrap_or_else(|| FALLBACK.into());
-    ([parse_rgb(&top), parse_rgb(&bottom)], accent)
+    (Room { colors: [&top, &bottom, &halo].map(|c| parse_rgb(c)), light: 1.0 }, accent)
 }
 
-/// Sin portada: el fondo base.
+/// Sin portada: el fondo base, sin luz.
 fn bare_palette() -> (Room, String) {
-    ([parse_rgb("#050506"); 2], FALLBACK.into())
+    (Room { colors: [parse_rgb("#050506"); 3], light: 0.0 }, FALLBACK.into())
 }
 
-fn dominant(texture: &gdk::Texture) -> String {
+fn dominant(texture: &gdk::Texture) -> (String, Option<String>) {
     let mut downloader = gdk::TextureDownloader::new(texture);
     downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
     color::dominant(&downloader.download_bytes().0)
@@ -229,7 +261,7 @@ fn just_ended(playing: bool, position: u64, duration: u64, already: bool) -> boo
 
 impl Sala {
     pub fn new() -> Sala {
-        let background = gtk::DrawingArea::new();
+        let background = Lienzo::new(0);
 
         let images = [gtk::Image::new(), gtk::Image::new()];
         let covers = gtk::Stack::builder()
@@ -302,7 +334,7 @@ impl Sala {
         let lyrics_button = control(LYRICS, "Mostrar letra", 44, 24, gtk::AccessibleRole::ToggleButton);
         previous.add_css_class("strong");
         next.add_css_class("strong");
-        let play = gtk::DrawingArea::builder().content_width(92).content_height(92).build();
+        let play = Lienzo::new(92);
         let play_button = gtk::Button::builder().child(&play).valign(gtk::Align::Center).build();
         play_button.add_css_class("play");
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 18);
@@ -386,8 +418,12 @@ impl Sala {
             .transition_duration(300)
             .overflow(gtk::Overflow::Visible)
             .build();
+        let place = gtk::DrawingArea::new();
+        let lit = gtk::Overlay::builder().child(&place).build();
+        lit.add_overlay(&stage);
+        lit.set_measure_overlay(&stage, true);
         stage.add_child(&covers);
-        content.append(&stage);
+        content.append(&lit);
         content.append(&details);
         content.append(&empty);
 
@@ -419,6 +455,9 @@ impl Sala {
         let sala = Sala(Rc::new(Inner {
             body,
             background,
+            place,
+            away: Cell::new(false),
+            room: Cell::new(color),
             covers,
             images,
             thumb: RefCell::default(),
@@ -439,6 +478,7 @@ impl Sala {
             total,
             shuffle,
             play,
+            echo: Cell::new(None),
             play_button,
             repeat,
             empty,
@@ -495,7 +535,7 @@ impl Sala {
 
     /// El fondo, el cuerpo y el aviso los coloca la ventana: el fondo lo comparten los cuartos.
     pub fn background(&self) -> &gtk::DrawingArea {
-        &self.0.background
+        self.0.background.upcast_ref()
     }
 
     pub fn body(&self) -> &gtk::Box {
@@ -754,15 +794,16 @@ impl Sala {
         }
         // La demostración contesta dentro de `load`, sin avisar.
         let answered = empty != (ui.letra.empty(), ui.letra.known_empty());
-        if answered {
-            self.paint_modes();
-        }
         if had_track != track.is_some() || answered {
+            self.paint_modes();
             self.relayout();
         }
         ui.details.set_visible(track.is_some());
         ui.empty.set_visible(track.is_none());
-        ui.playing.set(playing && track.is_some());
+        let was_playing = ui.playing.replace(playing && track.is_some());
+        if had_track && !was_playing && ui.playing.get() {
+            ui.echo.set(Some(Instant::now()));
+        }
         ui.duration.set(track.map_or(0, |t| t.duration_ms));
         ui.base.set(clamp_position(position_ms, ui.duration.get()));
         ui.since.set(Instant::now());
@@ -805,6 +846,10 @@ impl Sala {
     /// Muestra u oculta la letra y recuerda la elección.
     pub fn toggle_lyrics(&self) {
         let ui = &self.0;
+        if ui.lyrics_on.get() && ui.track.borrow().is_some() && ui.letra.empty().is_some() {
+            self.notify(ui.letra.known_empty().unwrap_or("Buscando la letra…"));
+            return;
+        }
         let on = !ui.lyrics_on.get();
         ui.lyrics_on.set(on);
         if let Err(error) = settings::write(&settings::path(), "lyrics", on.into()) {
@@ -877,16 +922,17 @@ impl Sala {
             Repeat::One => "Repetir una canción",
         };
         let svg = if repeat == Repeat::One { REPEAT_ONE } else { REPEAT };
-        let lyrics_on = ui.lyrics_on.get();
-        let lyrics_name = match ui.letra.known_empty() {
-            _ if !lyrics_on => "Mostrar letra".to_string(),
-            Some(why) => format!("Ocultar letra. {why}"),
-            None => "Ocultar letra".to_string(),
-        };
+        let (lyrics_active, lyrics_sensitive, lyrics_name) = lyrics_button_state(
+            ui.lyrics_on.get(),
+            ui.track.borrow().is_some(),
+            ui.letra.empty(),
+            ui.letra.known_empty(),
+        );
+        ui.lyrics_button.set_sensitive(lyrics_sensitive);
         for (button, svg, on, name) in [
             (&ui.shuffle, SHUFFLE, ui.shuffle_on.get(), "Aleatorio"),
             (&ui.repeat, svg, repeat != Repeat::Off, repeat_name),
-            (&ui.lyrics_button, LYRICS, lyrics_on, lyrics_name.as_str()),
+            (&ui.lyrics_button, LYRICS, lyrics_active, lyrics_name),
         ] {
             let face = button.child();
             if let Some(image) = face.as_ref().and_then(|f| f.first_child()).and_downcast::<gtk::Image>() {
@@ -911,8 +957,23 @@ impl Sala {
     fn set_palette(&self, (room, accent): (Room, String)) {
         let ui = &self.0;
         ui.accent.replace(accent);
+        ui.room.set(room);
+        self.start_fade();
+        ui.bars.queue_draw();
+        self.paint_modes();
+    }
+
+    /// Al salir de la Sala la luz se apaga, y al volver se enciende.
+    pub(super) fn set_away(&self, away: bool) {
+        self.0.away.set(away);
+        self.start_fade();
+    }
+
+    fn start_fade(&self) {
+        let ui = &self.0;
+        let room = ui.room.get();
         ui.fade_from.set(ui.color.get());
-        ui.fade_to.set(room);
+        ui.fade_to.set(if ui.away.get() { Room { light: 0.0, ..room } } else { room });
         ui.fade_since.set(Instant::now());
         // El fondo se ve en todos los cuartos.
         if !self.window_visible() || !self.animations() {
@@ -925,11 +986,7 @@ impl Sala {
                 };
                 let ui = &sala.0;
                 let t = (ui.fade_since.get().elapsed().as_secs_f64() / FADE).min(1.0);
-                let (from, to) = (ui.fade_from.get(), ui.fade_to.get());
-                let mix = |a: f64, b: f64| a + (b - a) * t;
-                ui.color.set(std::array::from_fn(|i| {
-                    (mix(from[i].0, to[i].0), mix(from[i].1, to[i].1), mix(from[i].2, to[i].2))
-                }));
+                ui.color.set(ui.fade_from.get().mix(ui.fade_to.get(), t));
                 ui.background.queue_draw();
                 if t < 1.0 {
                     glib::ControlFlow::Continue
@@ -940,8 +997,6 @@ impl Sala {
             });
             ui.fade.replace(Some(id));
         }
-        ui.bars.queue_draw();
-        self.paint_modes();
     }
 
     fn end_fade(&self) {
@@ -1019,10 +1074,16 @@ impl Sala {
     fn connect_drawing(&self) {
         let weak = Rc::downgrade(&self.0);
         let w = weak.clone();
-        self.0.background.set_draw_func(move |_, cr, _, height| {
+        self.0.background.set_paint(move |snapshot, width, height| {
             if let Some(ui) = w.upgrade() {
-                let [top, bottom] = ui.color.get();
-                let _ = paint::glow(cr, height.into(), top, bottom);
+                Sala(ui).paint_room(snapshot, width, height);
+            }
+        });
+        // La portada se mueve al abrir la letra sin que cambie la ventana.
+        let w = weak.clone();
+        self.0.place.connect_resize(move |_, _, _| {
+            if let Some(ui) = w.upgrade() {
+                ui.background.queue_draw();
             }
         });
         let w = weak.clone();
@@ -1045,10 +1106,17 @@ impl Sala {
             }
         });
         let w = weak.clone();
-        self.0.play.set_draw_func(move |_, cr, width, height| {
+        self.0.play.set_paint(move |snapshot, width, height| {
             if let Some(ui) = w.upgrade() {
                 let breathing = 1.0 + 0.01 * ui.amplitude.get() * (1.0 - (ui.seconds.get() * TAU / 3.0).cos());
-                let _ = paint::play(cr, width.into(), height.into(), ui.playing.get(), ui.angle.get(), breathing);
+                let (w, h) = (width.into(), height.into());
+                // Solo al arrancar se usa más lugar que el del botón.
+                if let Some(t) = Sala(ui.clone()).echo() {
+                    let cr = snapshot.append_cairo(&around(width, height, width * (paint::ECHO as f32 - 1.0)));
+                    let _ = paint::echo(&cr, w, h, ui.angle.get(), t);
+                }
+                let cr = snapshot.append_cairo(&around(width, height, 0.0));
+                let _ = paint::play(&cr, w, h, ui.playing.get(), ui.angle.get(), breathing);
             }
         });
         self.0.bars.set_draw_func(move |_, cr, _, height| {
@@ -1058,6 +1126,33 @@ impl Sala {
                 let _ = paint::bars(cr, height.into(), moving.then(|| ui.seconds.get()), accent);
             }
         });
+    }
+
+    /// El fondo de toda la ventana y la luz que sale de detrás de la portada.
+    fn paint_room(&self, snapshot: &gtk::Snapshot, width: f32, height: f32) {
+        let ui = &self.0;
+        let room = ui.color.get();
+        let all = graphene::Rect::new(0.0, 0.0, width, height);
+        let stop = |at, (r, g, b): paint::Rgb, alpha: f64| {
+            gsk::ColorStop::new(at, gdk::RGBA::new(r as f32, g as f32, b as f32, alpha as f32))
+        };
+        let [top, bottom, light] = room.colors;
+        let (start, end) = (graphene::Point::new(0.0, 0.0), graphene::Point::new(0.0, height));
+        snapshot.append_linear_gradient(&all, &start, &end, &[stop(0.0, top, 1.0), stop(1.0, bottom, 1.0)]);
+
+        // El alto es el de la portada; el ancho, el de la columna.
+        let Some(place) = ui.place.compute_bounds(&ui.background) else { return };
+        let radius = place.height() * REACH;
+        // Con la letra en el lugar de la portada, la luz queda detrás del texto: más tenue.
+        let covered = ui.stage.visible_child().as_ref() == Some(ui.covers.upcast_ref());
+        let level = room.light * (EMBER + (1.0 - EMBER) * self.level()) * if covered { 1.0 } else { 0.4 };
+        if radius <= 0.0 || level <= 0.0 {
+            return;
+        }
+        // Caída suave: una recta dejaría ver el borde del círculo.
+        let stops = [(0.0, 1.0), (0.42, 0.95), (0.56, 0.62), (0.7, 0.3), (0.85, 0.08), (1.0, 0.0)];
+        let stops = stops.map(|(at, alpha)| stop(at, light, alpha * level));
+        snapshot.append_radial_gradient(&all, &place.center(), radius, radius, 0.0, 1.0, &stops);
     }
 
     fn connect_input(&self, previous: &gtk::Button, next: &gtk::Button) {
@@ -1205,6 +1300,17 @@ impl Sala {
         self.0.body.settings().is_gtk_enable_animations()
     }
 
+    /// Cuánto suena, de 0 a 1; sin animaciones cambia de golpe.
+    fn level(&self) -> f64 {
+        if self.animations() { self.0.amplitude.get() } else { f64::from(u8::from(self.0.playing.get())) }
+    }
+
+    /// Por dónde va el eco de la flor, de 0 a 1.
+    fn echo(&self) -> Option<f64> {
+        let t = self.0.echo.get()?.elapsed().as_secs_f64() / ECHO_TIME;
+        (t < 1.0 && self.animations()).then_some(t)
+    }
+
     /// Sonando se anima; en pausa sigue hasta que la onda queda plana.
     fn wants_frames(&self) -> bool {
         self.visible() && self.animations() && (self.0.playing.get() || self.0.amplitude.get() > 0.0)
@@ -1251,6 +1357,7 @@ impl Sala {
         }
         self.refresh();
         self.follow();
+        ui.background.queue_draw();
         ui.play.queue_draw();
         ui.bars.queue_draw();
     }
@@ -1271,7 +1378,10 @@ impl Sala {
         if (target - amplitude).abs() < 0.002 {
             amplitude = target;
         }
-        ui.amplitude.set(amplitude);
+        // La luz solo se vuelve a pintar mientras se enciende o se apaga.
+        if ui.amplitude.replace(amplitude) != amplitude {
+            ui.background.queue_draw();
+        }
         if playing {
             ui.phase.set((ui.phase.get() + dt * 0.3) % 1.0);
             ui.angle.set((ui.angle.get() + dt * TAU / 24.0) % TAU);
@@ -1368,6 +1478,7 @@ impl Sala {
         } else {
             ui.stage.set_visible_child(&ui.covers);
         }
+        ui.background.queue_draw();
         ui.side.set_reveal_child(split);
     }
 }
@@ -1375,6 +1486,26 @@ impl Sala {
 /// Encendida y con canción, el panel solo se quita si no hay nada que leer.
 fn shows_panel(on: bool, track: bool, empty: Option<&str>) -> bool {
     on && track && empty.is_none()
+}
+
+/// Estado visual del botón de letra: encendido, sensible y etiqueta.
+fn lyrics_button_state(
+    on: bool,
+    track: bool,
+    empty: Option<&'static str>,
+    known_empty: Option<&'static str>,
+) -> (bool, bool, &'static str) {
+    if !on {
+        return (false, true, "Mostrar letra");
+    }
+    if !track {
+        return (true, true, "Ocultar letra");
+    }
+    match (empty, known_empty) {
+        (None, _) => (true, true, "Ocultar letra"),
+        (Some(_), Some(why)) => (false, false, why),
+        (Some(_), None) => (false, false, "Buscando la letra…"),
+    }
 }
 
 /// Lo que no sirve mientras se ve lo último que sonó.
@@ -1393,6 +1524,28 @@ mod tests {
         assert!(!shows_panel(true, true, Some("Es instrumental")));
         assert!(!shows_panel(false, true, None));
         assert!(!shows_panel(true, false, None));
+    }
+
+    #[test]
+    fn lyrics_button_turns_off_when_empty_and_stays_sensitive_without_track() {
+        use super::lyrics_button_state;
+        assert_eq!(
+            lyrics_button_state(false, true, Some("Es instrumental"), Some("Es instrumental")),
+            (false, true, "Mostrar letra")
+        );
+        assert_eq!(
+            lyrics_button_state(true, false, Some("Es instrumental"), Some("Es instrumental")),
+            (true, true, "Ocultar letra")
+        );
+        assert_eq!(lyrics_button_state(true, true, None, None), (true, true, "Ocultar letra"));
+        assert_eq!(
+            lyrics_button_state(true, true, Some("Es instrumental"), Some("Es instrumental")),
+            (false, false, "Es instrumental")
+        );
+        assert_eq!(
+            lyrics_button_state(true, true, Some("Es instrumental"), None),
+            (false, false, "Buscando la letra…")
+        );
     }
 
     #[test]

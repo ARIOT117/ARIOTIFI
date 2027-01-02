@@ -3,6 +3,7 @@ pub mod coleccion;
 mod disco;
 pub mod foco;
 pub mod letra;
+mod lienzo;
 mod muestra;
 mod pastilla;
 mod portadas;
@@ -152,11 +153,12 @@ pub fn window(
             room.grab_focus();
         }
     });
-    let (target, other, shown) = (stack.clone(), coleccion.clone(), pill.clone());
+    let (target, other, shown, lit) = (stack.clone(), coleccion.clone(), pill.clone(), sala.clone());
     shelf.connect_toggled(move |shelf| {
         let away = shelf.is_active();
         target.set_visible_child_name(if away { "coleccion" } else { "sala" });
         shown.set_away(away);
+        lit.set_away(away);
         if away {
             other.enter();
         }

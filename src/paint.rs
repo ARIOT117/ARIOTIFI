@@ -1,10 +1,13 @@
 // Formas de flower-music@ariot117/ui/paint.js. Las medidas en unidades del widget
 // original (onda de 12 de alto, botón de 46, barritas de 9) se escalan al tamaño pedido.
 
-use gtk::cairo::{Context, Error, LineCap, LineJoin, LinearGradient};
+use gtk::cairo::{Context, Error, LineCap, LineJoin};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub type Rgb = (f64, f64, f64);
+
+/// Hasta dónde crece el eco de la flor.
+pub const ECHO: f64 = 1.25;
 
 fn smooth(edge: f64, x: f64) -> f64 {
     let t = (x / edge).clamp(0.0, 1.0);
@@ -117,6 +120,14 @@ pub fn play(cr: &Context, w: f64, h: f64, playing: bool, angle: f64, breathing: 
     cr.fill()
 }
 
+/// Un pétalo de luz que sale de la flor al empezar a sonar; `t` va de 0 a 1.
+pub fn echo(cr: &Context, w: f64, h: f64, angle: f64, t: f64) -> Result<(), Error> {
+    let out = 1.0 - (1.0 - t).powi(3);
+    flower(cr, w / 2.0, h / 2.0, w.min(h) / 2.0 * (1.0 + (ECHO - 1.0) * out), 0.028, angle);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.34 * (1.0 - t));
+    cr.fill()
+}
+
 /// La nota que el widget dibuja cuando no hay portada.
 pub fn note(cr: &Context, w: f64, h: f64) -> Result<(), Error> {
     rounded(cr, 0.0, 0.0, w, h, 16.0);
@@ -174,15 +185,6 @@ pub fn bars(cr: &Context, h: f64, seconds: Option<f64>, color: Rgb) -> Result<()
         cr.stroke()?;
     }
     Ok(())
-}
-
-/// La luz del cuarto: toda la ventana en el color de la portada.
-pub fn glow(cr: &Context, h: f64, top: Rgb, bottom: Rgb) -> Result<(), Error> {
-    let gradient = LinearGradient::new(0.0, 0.0, 0.0, h);
-    gradient.add_color_stop_rgb(0.0, top.0, top.1, top.2);
-    gradient.add_color_stop_rgb(1.0, bottom.0, bottom.1, bottom.2);
-    cr.set_source(&gradient)?;
-    cr.paint()
 }
 
 #[cfg(test)]

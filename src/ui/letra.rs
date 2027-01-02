@@ -445,7 +445,7 @@ impl Letra {
             // Sin tiempos: más o menos un paso por renglón.
             let duration = self.duration_ms();
             let rows = ui.labels.borrow().first().map(|l| l.label().lines().count().max(1) as u64);
-            rows.filter(|_| position < duration).map(|rows| Duration::from_millis((duration / rows).max(1000)))
+            rows.filter(|_| position < duration).map(|rows| Duration::from_millis((duration / rows).clamp(1000, 5000)))
         } else {
             ui.lines.borrow().get(ui.now.get().map_or(0, |i| i + 1)).map(|line| {
                 Duration::from_millis(line.at_ms.saturating_sub(position).max(1))

@@ -36,13 +36,15 @@ def main():
     args=parser.parse_args()
     if not shutil.which('gnome-shell') or not shutil.which('gnome-extensions'):
         parser.error('Se necesita GNOME Shell y gnome-extensions.')
+    supported=[str(v) for v in json.loads((ROOT/UUID/'metadata.json').read_text())['shell-version']]
     version=subprocess.check_output(['gnome-shell','--version'],text=True).strip()
-    if args.action=='install' and ' 50.' not in version and not version.endswith(' 50'):
-        parser.error('Esta extensión declara soporte para GNOME Shell 50; detectado: '+version)
+    major=version.split()[-1].split('.')[0] if version else ''
+    if args.action=='install' and major not in supported:
+        parser.error(f"Esta extensión declara soporte para GNOME Shell {', '.join(supported)}; detectado: {version}")
     prefs=settings()
     if args.action=='install':
         if args.check:
-            print('GNOME Shell 50 detectado. No se modificó ningún archivo.')
+            print(f'{version} detectado. No se modificó ningún archivo.')
             return 0
         backup=BACKUPS/datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         backup.mkdir(parents=True)

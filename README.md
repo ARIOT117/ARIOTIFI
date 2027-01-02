@@ -2,18 +2,25 @@
 
 Reproductor de Spotify para GNOME, hecho en Rust y GTK4. La ventana toma el color de la portada, la letra sigue la música y el panel tiene su propio widget. El audio lo pone Soloist, el reproductor oficial de Spotify, que corre como proceso aparte.
 
-![Sala: portada, controles y letra](docs/capturas/sala.png)
+![Sala con la letra encendida: la línea que suena va en blanco](docs/capturas/sala.png)
 
-![Colección: la repisa de discos](docs/capturas/coleccion.png)
+| | |
+| --- | --- |
+| ![Sala sin letra: la portada al centro y su luz en el fondo](docs/capturas/portada.png) | ![Colección: la repisa de discos](docs/capturas/coleccion.png) |
+| **Sala.** La luz del fondo sale de los colores de la portada. | **Colección.** Tus discos y listas, con lo que suena arriba. |
+| ![Buscar: resultados sobre la ventana oscurecida](docs/capturas/buscar.png) | ![Foco: portada y letra a pantalla completa](docs/capturas/foco.png) |
+| **Buscar.** Con `/` desde cualquier lado; Enter reproduce. | **Foco.** Pantalla completa con `F11`. |
 
-Las capturas son de la demostración (`cargo run -- --demo`), con discos y letras inventados.
+Son capturas de pantalla de la app corriendo en GNOME con la demostración (`cargo run -- --demo`): los discos, artistas y letras son inventados.
 
 ## Qué necesitas
 
 - Linux con GNOME y una cuenta de Spotify Premium.
-- Rust con `cargo` y los archivos de desarrollo de GTK 4.14 o más nuevo.
+- Rust con `cargo` y los archivos de desarrollo de GTK 4.14 o más nuevo (`scripts/instalar.sh` avisa si falta algo):
+  - Fedora: `sudo dnf install cargo gcc pkgconf-pkg-config gtk4-devel`
+  - Ubuntu / Debian: `sudo apt install cargo gcc pkg-config libgtk-4-dev`
 - Una clave de Soloist y una app personal en el panel de desarrolladores de Spotify; abajo se explica dónde va cada una.
-- GNOME 50, solo para el widget del panel.
+- GNOME 50 o 51, solo para el widget del panel.
 
 ## Instalar y quitar
 
@@ -68,7 +75,7 @@ Cierra sesión y vuelve a entrar para cargarlo. Más detalles en [`widget/README
 | `Esc` | Cerrar Buscar, salir de Foco o volver a la repisa |
 | `Alt+←` | Volver a la repisa |
 
-Las teclas multimedia del teclado también funcionan. Cerrar la ventana detiene la música.
+Las teclas multimedia del teclado también funcionan. Cerrar la ventana detiene la música. Si la canción no tiene letra o es instrumental, el panel y el botón se cierran solos y vuelven con la siguiente que sí tenga.
 
 ## Actualizar Soloist
 
