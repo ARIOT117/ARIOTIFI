@@ -1,8 +1,41 @@
+<div align="center">
+
 # Spoty
 
-Reproductor de Spotify para GNOME, hecho en Rust y GTK4. La ventana toma el color de la portada, la letra sigue la música y el panel tiene su propio widget. El audio lo pone Soloist, el reproductor oficial de Spotify, que corre como proceso aparte.
+**Reproductor de Spotify para GNOME, con letras que siguen la música y widget para el panel**
+
+![Rust](https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white)
+![GTK 4.14 o más nuevo](https://img.shields.io/badge/GTK-4.14+-4A86CF?style=flat&logo=gtk&logoColor=white)
+![GNOME 50 y 51](https://img.shields.io/badge/GNOME-50_%2F_51-4A86CF?style=flat&logo=gnome&logoColor=white)
+![Fedora](https://img.shields.io/badge/Fedora-51A2DA?style=flat&logo=fedora&logoColor=white)
+![Ubuntu](https://img.shields.io/badge/Ubuntu-E95420?style=flat&logo=ubuntu&logoColor=white)
+![Licencia MIT](https://img.shields.io/badge/licencia-MIT-2ea44f?style=flat)
+
+[Instalar](#instalar-y-quitar) · [Teclas](#teclas) · [Widget](#widget-del-panel) · [Reportar un error](https://github.com/ARIOT117/ARIOTIFI/issues)
+
+</div>
+
+---
 
 ![Sala con la letra encendida: la línea que suena va en blanco](docs/capturas/sala.png)
+
+## Qué es
+
+Un reproductor de Spotify hecho en Rust y GTK4. La ventana toma el color de la portada, la letra sigue la música y el panel tiene su propio widget. El audio lo pone Soloist, el reproductor oficial de Spotify, que corre como proceso aparte.
+
+## Funciones
+
+| Función | Qué hace |
+| --- | --- |
+| **Color de la portada** | El fondo y la luz de la ventana salen de los colores del disco que suena |
+| **Letra sincronizada** | Sigue la canción línea por línea. Si no hay letra, el panel se cierra solo |
+| **Colección** | Tus discos, listas y canciones guardadas en una repisa |
+| **Buscar** | Con `/` desde cualquier pantalla; Enter reproduce |
+| **Foco** | Portada y letra a pantalla completa |
+| **Widget del panel** | Portada, pausa y siguiente en la barra de GNOME |
+| **Poco consumo** | 142.4 MiB y 6.7 % de un núcleo sonando ([mediciones](#mediciones)) |
+
+## Capturas
 
 | | |
 | --- | --- |
@@ -99,6 +132,24 @@ Metas: menos de 250 MiB de PSS y nada de animación en pausa, minimizada u ocult
 | 2026-12-27 | Sonando, sesión real, letra encendida | 142.4 MiB | 6.7 % |
 | 2026-12-27 | Sonando y minimizada, sesión real | 150.9 MiB | 1.3 % |
 
+## Hecho con
+
+| Tecnología | Para qué |
+| --- | --- |
+| Rust | Toda la app: sesión, biblioteca, letras y reproducción |
+| GTK4 | La ventana y el dibujo de la luz, la onda y la flor |
+| Soloist | El audio. Es el reproductor oficial de Spotify y corre aparte |
+| LRCLIB | Las letras |
+| GJS | El widget del panel |
+
+```
+src/          app: sesión, biblioteca, letras, colores y MPRIS
+src/ui/       pantallas: Sala, Colección, Buscar y Foco
+widget/       Flower Music, la extensión de GNOME
+scripts/      instalar, actualizar Soloist y medir consumo
+docs/         diseño y capturas
+```
+
 ## Licencias y avisos
 
 - Código bajo [licencia MIT](LICENSE), de Diego Esparza (ARIOT117).
@@ -106,3 +157,11 @@ Metas: menos de 250 MiB de PSS y nada de animación en pausa, minimizada u ocult
 - Soloist es de Spotify, tiene sus propios términos y no se redistribuye: se descarga del sitio oficial.
 - Letras: [LRCLIB](https://lrclib.net).
 - Avisos de terceros en [`NOTICE.md`](NOTICE.md). Las bibliotecas de Rust conservan sus licencias (ver `Cargo.lock`).
+
+---
+
+<div align="center">
+
+<sub>Hecho por <a href="https://github.com/ARIOT117">Diego Esparza (ARIOT117)</a> · Chihuahua, México · <a href="https://ariot117.vercel.app">Portafolio</a></sub>
+
+</div>
